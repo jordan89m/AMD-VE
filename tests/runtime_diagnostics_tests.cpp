@@ -35,12 +35,11 @@ void testMigraphxReadyReport() {
     check(report.rocmHipFallbackReady,
           "fully provisioned ROCm snapshot should keep ROCm/HIP fallback ready too");
     check(report.ncnnFallbackReady, "vulkan-ready snapshot should also keep ncnn fallback ready");
+    // Ready summary is the same on Windows when MIGraphX is built
+    // against a Windows ROCm install.
 #if defined(_WIN32)
-    // The ROCm/MiGraphX summary is Linux-only on Windows by design.
-    check(report.summary().find("Linux-only") != std::string::npos,
-          "Windows summary should say ROCm/MiGraphX diagnostics are Linux-only");
-    check(report.summary().find("DirectML") != std::string::npos,
-          "Windows summary should mention the DirectML path");
+    check(report.summary().find("preferred AMD execution path") != std::string::npos,
+          "ready summary should mention preferred AMD execution path");
 #else
     check(report.summary().find("preferred AMD execution path") != std::string::npos,
           "ready summary should mention preferred AMD execution path");

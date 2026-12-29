@@ -174,15 +174,17 @@ std::unique_ptr<IAcceleratorBackend> BackendManager::createBackend(BackendType r
     }
 
     if (requested == BackendType::Auto) {
-        // Auto order follows the platform's inference stack. Windows has
-        // no MiGraphX/ROCm, so it never probes them: DirectML first,
-        // then the Vulkan paths. Linux keeps MiGraphX first.
+        // Auto order follows the platform's inference stack: MiGraphX
+        // first when compiled in and available (Linux, or Windows
+        // builds against a Windows ROCm install), then DirectML on
+        // Windows / ROCm-HIP on Linux, then the Vulkan paths.
         struct Candidate {
             BackendType type;
             const char* label;
         };
 #if defined(_WIN32)
         const Candidate candidates[] = {
+            {BackendType::MiGraphX, "MiGraphX"},
             {BackendType::DirectMl, "DirectML"},
             {BackendType::VulkanCompute, "Vulkan Compute"},
             {BackendType::NcnnVulkan, "NCNN Vulkan"},

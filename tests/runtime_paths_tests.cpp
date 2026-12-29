@@ -154,14 +154,23 @@ void testBundledMiGraphXCompilerEnvOverridesPrependToolchainPaths() {
 
     check(pathValue.find((tempDir / "bin").string()) == 0,
           "bundled PATH override should prepend the bundled compiler bin directory");
+#if defined(_WIN32)
+    // Windows DLL resolution uses PATH: library dirs ride in the
+    // single PATH override instead of LD_LIBRARY_PATH.
+    check(pathValue.find((tempDir / "lib").string()) != std::string::npos,
+          "bundled PATH override should include the bundled compiler lib directory");
+    check(pathValue.find((tempDir / "lib" / "migraphx" / "lib").string()) != std::string::npos,
+          "bundled PATH override should include nested MiGraphX libs");
+#else
     check(libraryValue.find((tempDir / "lib").string()) == 0,
           "bundled LD_LIBRARY_PATH override should prepend the bundled compiler lib directory");
     check(libraryValue.find((tempDir / "lib" / "migraphx" / "lib").string()) != std::string::npos,
           "bundled LD_LIBRARY_PATH override should include nested MiGraphX libs");
-    check(pathValue.find("/usr/bin") != std::string::npos,
-          "bundled PATH override should preserve the existing PATH");
     check(libraryValue.find("/usr/lib") != std::string::npos,
           "bundled LD_LIBRARY_PATH override should preserve the existing library path");
+#endif
+    check(pathValue.find("/usr/bin") != std::string::npos,
+          "bundled PATH override should preserve the existing PATH");
 
     unsetEnvVar("AVE_BUNDLED_MIGRAPHX_PREFIX");
     unsetEnvVar("PATH");

@@ -85,14 +85,18 @@ option(AVE_INSTALL_RUNTIME_DEPS
 # Platform guards: these stacks do not exist on the other OS. Warn and
 # force off rather than failing deep inside a find_package call.
 if(WIN32)
+    # MIGraphX/HIP are allowed on Windows when built against a Windows
+    # ROCm install (e.g. C:\\AMD\\ROCm + a source-built MIGraphX);
+    # build-windows.ps1 -WithMigraphx wires that up. The ORT ROCm EP
+    # and rocTX remain Linux-only.
     foreach(_ave_linux_only IN ITEMS
-            AVE_HAVE_MIGRAPHX AVE_HAVE_HIP AVE_HAVE_ONNXRUNTIME_ROCM
+            AVE_HAVE_ONNXRUNTIME_ROCM
             AVE_HAVE_ROCTX AVE_INSTALL_BUNDLED_MIGRAPHX
             AVE_INSTALL_BUNDLED_MIGRAPHX_COMPILER)
         if(${_ave_linux_only})
             message(WARNING
                 "${_ave_linux_only}=ON is not supported on Windows "
-                "(MiGraphX/ROCm are Linux-only); disabling.")
+                "(Linux-only); disabling.")
             set(${_ave_linux_only} OFF)
         endif()
     endforeach()
@@ -545,6 +549,13 @@ if(WIN32)
 endif()
 if(AVE_HAVE_CURL AND CURL_FOUND)
     target_link_libraries(ave_core PUBLIC CURL::libcurl)
+endif()
+if(AVE_HAVE_MIGRAPHX AND WIN32 AND MSVC)
+    # MIGraphX's C++ header uses `module` as a type name, which MSVC
+    # rejects under /std:c++20 (module keyword). That one TU compiles
+    # as C++17; the rest of the app stays C++20.
+    set_source_files_properties(src/backends/migraphx_backend.cpp
+        PROPERTIES COMPILE_OPTIONS "/std:c++17")
 endif()
 if(AVE_HAVE_MIGRAPHX)
     if(migraphx_FOUND)

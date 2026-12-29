@@ -314,6 +314,12 @@ std::optional<std::filesystem::path> bundledMiGraphXDriverPath() {
         return wrappedDriver;
     }
 
+#if defined(_WIN32)
+    const fs::path driverExe = *prefix / "bin" / "migraphx-driver.exe";
+    if (pathExists(driverExe)) {
+        return driverExe;
+    }
+#endif
     const fs::path driver = *prefix / "bin" / "migraphx-driver";
     if (pathExists(driver)) {
         return driver;
@@ -352,16 +358,26 @@ std::vector<std::pair<std::string, std::string>> bundledMiGraphXCompilerEnvOverr
     std::vector<std::pair<std::string, std::string>> overrides;
 
     const auto pathEntries = bundledMiGraphXCompilerPathDirectories();
+    const auto libraryEntries = bundledMiGraphXCompilerLibraryDirectories();
+#if defined(_WIN32)
+    // Windows resolves DLLs via PATH, not LD_LIBRARY_PATH: one PATH
+    // override carrying both the compiler bin and library dirs.
+    std::vector<fs::path> combined = pathEntries;
+    combined.insert(combined.end(), libraryEntries.begin(), libraryEntries.end());
+    const std::string mergedPath = prependPathList(combined, "PATH");
+    if (!mergedPath.empty()) {
+        overrides.emplace_back("PATH", mergedPath);
+    }
+#else
     const std::string mergedPath = prependPathList(pathEntries, "PATH");
     if (!mergedPath.empty()) {
         overrides.emplace_back("PATH", mergedPath);
     }
-
-    const auto libraryEntries = bundledMiGraphXCompilerLibraryDirectories();
     const std::string mergedLibraryPath = prependPathList(libraryEntries, "LD_LIBRARY_PATH");
     if (!mergedLibraryPath.empty()) {
         overrides.emplace_back("LD_LIBRARY_PATH", mergedLibraryPath);
     }
+#endif
 
     if (const auto prefix = bundledMiGraphXPrefixImpl(); prefix.has_value()) {
         overrides.emplace_back("AVE_BUNDLED_MIGRAPHX_PREFIX", prefix->string());

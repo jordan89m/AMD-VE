@@ -231,6 +231,25 @@ bool ensureDir(const std::filesystem::path& path) {
 }
 
 bool hasAnyMiGraphXArtifact() {
+#if defined(_WIN32)
+    // Windows MIGraphX install (source-built against C:\\AMD\\ROCm):
+    // DLLs + driver live in <prefix>\\bin. Honour MIGRAPHX_PATH, then
+    // the default C:\\AMD\\MIGraphX, then PATH.
+    if (const char* env = std::getenv("MIGRAPHX_PATH");
+        env != nullptr && *env != '\0') {
+        const std::filesystem::path root(env);
+        if (fileExists((root / "bin" / "migraphx.dll").string())
+            || fileExists((root / "bin" / "migraphx-driver.exe").string())) {
+            return true;
+        }
+    }
+    if (fileExists("C:\\AMD\\MIGraphX\\bin\\migraphx.dll")
+        || fileExists("C:\\AMD\\MIGraphX\\bin\\migraphx-driver.exe")) {
+        return true;
+    }
+    return process_observer::commandInPath("migraphx-driver")
+        || bundledMiGraphXDriverPath().has_value();
+#endif
     if (const auto bundledPrefix = bundledMiGraphXPrefix(); bundledPrefix.has_value()) {
         if (fileExists(((*bundledPrefix) / "bin" / "migraphx-driver").string())) {
             return true;
@@ -263,6 +282,14 @@ bool hasAnyMiGraphXArtifact() {
 }
 
 bool hasAmdSignal() {
+#if defined(_WIN32)
+    if (const char* env = std::getenv("ROCM_PATH");
+        env != nullptr && *env != '\0' && fileExists(env)) {
+        return true;
+    }
+    return fileExists("C:\\AMD\\ROCm\\bin\\amdhip64_7.dll")
+        || fileExists("C:\\AMD\\ROCm");
+#endif
     return process_observer::commandInPath("rocminfo")
         || process_observer::commandInPath("rocm-smi")
         || fileExists("/opt/rocm");
@@ -4853,7 +4880,11 @@ bool MiGraphXBackend::supportsDirectOutputEncode() const { return true; }
 bool MiGraphXBackend::isAvailable(std::string& reason) const {
 #ifdef AVE_HAVE_MIGRAPHX
     if (!hasAmdSignal()) {
+#if defined(_WIN32)
+        reason = "ROCm not detected (expected ROCM_PATH or C:\\AMD\\ROCm).";
+#else
         reason = "ROCm tooling not detected (expected rocminfo/rocm-smi or /opt/rocm).";
+#endif
         return false;
     }
     if (!hasAnyMiGraphXArtifact()) {

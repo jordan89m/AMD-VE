@@ -1,7 +1,7 @@
 # AMD-VE on Windows
 
-AMD-VE is Linux-first: MiGraphX, HIP/ROCm and VAAPI do not exist on
-Windows (AMD does not ship MiGraphX for Windows). The Windows build
+AMD-VE is Linux-first: AMD does not ship MiGraphX for Windows, and
+VAAPI does not exist there. The default Windows build
 therefore uses the cross-platform parts of the stack:
 
 | Path | Linux | Windows |
@@ -13,8 +13,9 @@ therefore uses the cross-platform parts of the stack:
 | Hardware encode | VAAPI (`h264_vaapi`) | **AMF** (`h264_amf`, `hevc_amf`, `av1_amf`) |
 | GLSL shaders / VapourSynth | yes | yes (external tools permitting) |
 
-Backend auto-selection on Windows is DirectML → Vulkan Compute → NCNN
-Vulkan. It never probes MiGraphX/ROCm. The CLI name for the DirectML
+Backend auto-selection on Windows is MiGraphX (only when built with
+`-WithMigraphx`, see below) → DirectML → Vulkan Compute → NCNN
+Vulkan. The CLI name for the DirectML
 backend is `--backend directml`.
 
 This port was developed and cross-checked on Linux (MinGW cross-compile
@@ -122,9 +123,9 @@ extracted with the built-in `tar.exe` (bsdtar) — no `unzip` needed.
 
 ## Known limitations
 
-- No MiGraphX/ROCm/VAAPI on Windows; `.mxr` compiled models and the
-  MiGraphX compile sweep are Linux-only concepts (the sweep tool still
-  builds, but has nothing to compile for).
+- No VAAPI on Windows. MiGraphX/ROCm on Windows is opt-in and needs a
+  source-built MIGraphX (below); without it `.mxr` compiled models and
+  the MiGraphX compile sweep have nothing to compile for.
 - GPU telemetry (`rocm-smi`) is Linux-only and reports unavailable.
 - Shell commands run through `cmd.exe`. A literal `%VAR%` sequence in a
   file path will be expanded by cmd.exe inside quoted arguments —
@@ -136,3 +137,31 @@ extracted with the built-in `tar.exe` (bsdtar) — no `unzip` needed.
 - The GUI is a console-subsystem executable for now, so a console
   window with logs stays attached. That is intentional while the port
   is being shaken out.
+
+## Optional: MiGraphX backend on Windows (ROCm)
+
+AMD does not ship MIGraphX for Windows, but it builds from source
+against a Windows ROCm tarball (TheRock-style layout with HIP,
+rocBLAS, hipBLASLt and MIOpen; verified with ROCm 7.13.0 at
+`C:\AMD\ROCm` on an RX 6800 / gfx1030, MIGraphX develop
+`14e18417369230abaaeb4c4efe88af184ee71937`, version 2.21.0).
+
+Build MIGraphX with the tarball's clang-cl (host) + clang++ (HIP,
+`--rocm-device-lib-path=<ROCm>\lib\llvm\amdgcn\bitcode`),
+`GPU_TARGETS=gfx1030`, Python/MLIR/ComposableKernel off,
+MIOpen/rocBLAS/hipBLASLt on; small deps (rocm-cmake, abseil,
+protobuf, nlohmann-json, msgpack-cxx, eigen, sqlite3) go in a
+separate prefix. Install to `C:\AMD\MIGraphX`, then:
+
+```powershell
+.\build-windows.ps1 -WithMigraphx
+# or: .\build-windows.ps1 -WithMigraphx -RocmPath D:\ROCm -MigraphxPath D:\MIGraphX
+```
+
+That enables `AVE_HAVE_MIGRAPHX`/`AVE_HAVE_HIP`, stages the
+MIGraphX/ROCm runtime DLLs into `dist\...\bin`, and MiGraphX becomes
+the first auto-selected backend. `ave.exe --list-backends` should
+report `MiGraphX (ROCm): available`. ROCm kernel databases
+(rocBLAS/MIOpen) stay in the ROCm install and are found via
+`ROCM_PATH` or the `C:\AMD\ROCm` default probe. No CK/rocMLIR:
+convolutions go through MIOpen, GEMMs through rocBLAS/hipBLASLt.

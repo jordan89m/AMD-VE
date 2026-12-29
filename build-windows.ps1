@@ -22,7 +22,13 @@
 [CmdletBinding()]
 param(
     [switch]$SkipTests,
-    [switch]$Clean
+    [switch]$Clean,
+    # Build the MiGraphX (ROCm) backend against a Windows ROCm install
+    # plus a source-built MIGraphX (see docs/WINDOWS.md). Off by
+    # default; the default build is DirectML/Vulkan/NCNN only.
+    [switch]$WithMigraphx,
+    [string]$RocmPath = 'C:\AMD\ROCm',
+    [string]$MigraphxPath = 'C:\AMD\MIGraphX'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -179,11 +185,41 @@ if ((Test-Path $cacheFile) -and
 Write-Host 'Configuring (vcpkg will build FFmpeg/Qt/NCNN on first run; this takes a while) ...'
 # Pass the compiler explicitly: with the Ninja generator CMake otherwise
 # depends on cl.exe being discoverable through PATH alone.
-& $cmake --preset windows "-DCMAKE_C_COMPILER=$clPath" "-DCMAKE_CXX_COMPILER=$clPath"
+$configureArgs = @('--preset', 'windows', "-DCMAKE_C_COMPILER=$clPath", "-DCMAKE_CXX_COMPILER=$clPath")
+if ($WithMigraphx) {
+    if (-not (Test-Path (Join-Path $RocmPath 'bin\amdhip64_7.dll'))) {
+        Fail "ROCm not found at $RocmPath (expected bin\amdhip64_7.dll). Pass -RocmPath."
+    }
+    if (-not (Test-Path (Join-Path $MigraphxPath 'bin\migraphx.dll'))) {
+        Fail "MIGraphX not found at $MigraphxPath (expected bin\migraphx.dll). Pass -MigraphxPath."
+    }
+    $env:ROCM_PATH = $RocmPath
+    $env:MIGRAPHX_PATH = $MigraphxPath
+    # Build/test executables import migraphx/amdhip64 DLLs at load;
+    # migraphx.dll also needs sqlite3/zstd from the vcpkg install.
+    $env:PATH = "$MigraphxPath\bin;$RocmPath\bin;$Root\build-windows\vcpkg_installed\x64-windows\bin;$env:PATH"
+    $configureArgs += @(
+        '-DAVE_HAVE_MIGRAPHX=ON', '-DAVE_HAVE_HIP=ON',
+        "-DCMAKE_PREFIX_PATH=$MigraphxPath;$RocmPath"
+    )
+    Write-Host "MiGraphX backend: ROCm=$RocmPath MIGraphX=$MigraphxPath"
+}
+& $cmake @configureArgs
 if ($LASTEXITCODE -ne 0) { Fail 'CMake configure failed.' }
 
 Write-Host 'Building ...'
 & $cmake --build --preset windows
+if ($WithMigraphx) {
+    # Windows DLL search checks System32 before PATH, and System32 may
+    # carry an old Windows ML onnxruntime.dll; the NuGet ORT must sit
+    # next to the build-dir executables to win.
+    foreach ($dll in 'onnxruntime.dll','DirectML.dll') {
+        $src = Join-Path $ortNativeDir $dll
+        if (Test-Path $src) {
+            Copy-Item $src (Join-Path $Root 'build-windows') -Force
+        }
+    }
+}
 if ($LASTEXITCODE -ne 0) { Fail 'Build failed.' }
 
 if (-not $SkipTests) {
@@ -202,6 +238,26 @@ $stageDir = Join-Path $Root 'dist\amd-video-enhancer-windows'
 Write-Host "Staging install tree in $stageDir ..."
 & $cmake --install (Join-Path $Root 'build-windows') --prefix $stageDir
 if ($LASTEXITCODE -ne 0) { Fail 'CMake install failed.' }
+
+if ($WithMigraphx) {
+    # MIGraphX + ROCm runtime DLLs next to the executables so the
+    # staged tree runs without ROCm/MIGraphX on PATH. rocBLAS/MIOpen
+    # kernel databases stay in the ROCm install (found via ROCM_PATH
+    # or the C:\AMD\ROCm default probe).
+    $stageBinEarly = Join-Path $stageDir 'bin'
+    foreach ($dll in 'migraphx.dll','migraphx_c.dll','migraphx_device.dll',
+                     'migraphx_gpu.dll','migraphx_onnx.dll','migraphx_ref.dll',
+                     'migraphx-driver.exe','migraphx-hiprtc-driver.exe') {
+        $src = Join-Path $MigraphxPath "bin\$dll"
+        if (Test-Path $src) { Copy-Item $src $stageBinEarly -Force }
+    }
+    foreach ($dll in 'amdhip64_7.dll','MIOpen.dll','rocblas.dll',
+                     'libhipblaslt.dll','hiprtc07013.dll','amd_comgr.dll') {
+        $src = Join-Path $RocmPath "bin\$dll"
+        if (Test-Path $src) { Copy-Item $src $stageBinEarly -Force }
+    }
+    Write-Host 'Staged MiGraphX/ROCm runtime DLLs into bin.'
+}
 
 $vcpkgInstalled = Join-Path $Root 'build-windows\vcpkg_installed'
 $windeployqt = Get-ChildItem -Path $vcpkgInstalled `

@@ -165,7 +165,14 @@ std::string detectAmdGpuArch() {
 
 std::string detectRocmVersion() {
     static const std::string cached = []() -> std::string {
+#if defined(_WIN32)
+        const char* envRocm = std::getenv("ROCM_PATH");
+        const std::string root = (envRocm != nullptr && *envRocm != '\0')
+            ? envRocm : "C:\\AMD\\ROCm";
+        std::ifstream file(root + "\\.info\\version");
+#else
         std::ifstream file("/opt/rocm/.info/version");
+#endif
         std::string line;
         while (std::getline(file, line)) {
             if (!line.empty()) {
@@ -193,6 +200,11 @@ AmdRuntimeSnapshot probeAmdRuntimeSnapshot() {
         envRocm != nullptr && *envRocm != '\0') {
         snapshot.rocmRoot = envRocm;
     }
+#if defined(_WIN32)
+    if (!pathExists(snapshot.rocmRoot) && pathExists("C:\\AMD\\ROCm")) {
+        snapshot.rocmRoot = "C:\\AMD\\ROCm";
+    }
+#endif
 
     snapshot.rocmRootPresent = pathExists(snapshot.rocmRoot);
     snapshot.kfdDevicePresent = pathExists("/dev/kfd");
@@ -211,8 +223,18 @@ AmdRuntimeSnapshot probeAmdRuntimeSnapshot() {
     } else {
         snapshot.migraphxDriverPresent = process_observer::commandInPath("migraphx-driver");
     }
+#if defined(_WIN32)
+    if (!snapshot.migraphxDriverPresent) {
+        snapshot.migraphxDriverPresent =
+            pathExists("C:\\AMD\\MIGraphX\\bin\\migraphx-driver.exe");
+    }
+#endif
 
     std::vector<fs::path> migraphxLibraryCandidates{
+#if defined(_WIN32)
+        fs::path("C:\\AMD\\MIGraphX") / "bin" / "migraphx.dll",
+        fs::path(snapshot.rocmRoot) / "bin" / "migraphx.dll",
+#endif
         fs::path(snapshot.rocmRoot) / "lib" / "libmigraphx.so",
         fs::path(snapshot.rocmRoot) / "lib64" / "libmigraphx.so",
         "/usr/lib/libmigraphx.so",
@@ -242,6 +264,10 @@ AmdRuntimeSnapshot probeAmdRuntimeSnapshot() {
     snapshot.onnxruntimeRocmProviderPresent = onnxRuntimeRocmProviderDetected();
 
     snapshot.hipRuntimePresent = anyPathExists({
+#if defined(_WIN32)
+        fs::path(snapshot.rocmRoot) / "bin" / "amdhip64_7.dll",
+        fs::path(snapshot.rocmRoot) / "bin" / "amdhip64.dll",
+#endif
         fs::path(snapshot.rocmRoot) / "lib" / "libamdhip64.so",
         fs::path(snapshot.rocmRoot) / "lib64" / "libamdhip64.so",
         "/usr/lib/libamdhip64.so",
@@ -258,6 +284,11 @@ AmdRuntimeSnapshot probeAmdRuntimeSnapshot() {
     }) || process_observer::commandInPath("vulkaninfo");
     snapshot.ncnnRuntimePresent = snapshot.vulkanLoaderPresent;
 
+#if defined(_WIN32)
+    // No /dev/kfd on Windows; HIP runtime presence is the device gate.
+    snapshot.kfdDevicePresent = snapshot.hipRuntimePresent;
+    snapshot.kfdAccessible = snapshot.hipRuntimePresent;
+#endif
     snapshot.gpuArch = detectAmdGpuArch();
 
     return snapshot;
@@ -394,10 +425,12 @@ RuntimeDiagnosticsReport collectRuntimeDiagnostics() {
 
 std::string RuntimeDiagnosticsReport::summary() const {
 #if defined(_WIN32)
-    // The checks below probe the Linux ROCm/MiGraphX stack, which does
-    // not exist on Windows; say so instead of reporting it as broken.
-    return "ROCm/MiGraphX diagnostics are Linux-only. On Windows the "
-           "inference paths are DirectML, Vulkan Compute and NCNN Vulkan "
+    if (migraphxReady) {
+        return "ROCm and MiGraphX look ready for the preferred AMD execution path.";
+    }
+    return "MiGraphX is not ready on Windows (needs a Windows ROCm install "
+           "plus MIGraphX, e.g. build-windows.ps1 -WithMigraphx); DirectML, "
+           "Vulkan Compute and NCNN Vulkan remain available "
            "(see --list-backends).";
 #else
     if (migraphxReady) {
