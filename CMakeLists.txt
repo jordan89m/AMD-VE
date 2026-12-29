@@ -1037,7 +1037,12 @@ if(WIN32)
         # live there, outside its default search paths).
         set(_ave_runtime_dep_dirs "${ONNXRUNTIME_ROOT}/runtimes/win-x64/native")
         foreach(_ave_prefix IN LISTS CMAKE_PREFIX_PATH)
-            list(APPEND _ave_runtime_dep_dirs "${_ave_prefix}/bin")
+            # Skip vcpkg: its DLLs are already applocal-copied next to
+            # the build-dir executables, and listing both copies makes
+            # resolution fail with "Multiple conflicting paths" (zstd).
+            if(NOT _ave_prefix MATCHES "vcpkg_installed")
+                list(APPEND _ave_runtime_dep_dirs "${_ave_prefix}/bin")
+            endif()
         endforeach()
         foreach(_ave_env IN ITEMS MIGRAPHX_PATH ROCM_PATH)
             if(DEFINED ENV{${_ave_env}} AND NOT "$ENV{${_ave_env}}" STREQUAL "")
