@@ -70,9 +70,15 @@ foreach ($line in $envDump) {
         [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
     }
 }
-if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+$cl = Get-Command cl.exe -ErrorAction SilentlyContinue
+if (-not $cl) {
     Fail 'cl.exe is not on PATH after loading the VS developer environment.'
 }
+if (-not $env:INCLUDE -or -not $env:LIB) {
+    Fail 'INCLUDE/LIB are not set after loading the VS developer environment; the VsDevCmd import did not take. Try running from a Developer PowerShell for VS 2022.'
+}
+$clPath = $cl.Source
+Write-Host "MSVC: $clPath"
 
 $cmake = Find-Tool 'cmake.exe' @(
     (Join-Path $vsPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'))
@@ -154,8 +160,20 @@ if ($Clean -and (Test-Path (Join-Path $Root 'build-windows'))) {
     Remove-Item -Recurse -Force (Join-Path $Root 'build-windows')
 }
 
+# A configure that failed before finding a compiler leaves a cache with
+# CMAKE_CXX_COMPILER-NOTFOUND; drop it so detection runs again.
+$cacheFile = Join-Path $Root 'build-windows\CMakeCache.txt'
+if ((Test-Path $cacheFile) -and
+    (Select-String -Path $cacheFile -Pattern 'CMAKE_CXX_COMPILER:.*NOTFOUND' -Quiet)) {
+    Write-Host 'Removing stale CMake cache (compiler was not found last run) ...'
+    Remove-Item -Force $cacheFile
+    Remove-Item -Recurse -Force (Join-Path $Root 'build-windows\CMakeFiles') -ErrorAction SilentlyContinue
+}
+
 Write-Host 'Configuring (vcpkg will build FFmpeg/Qt/NCNN on first run; this takes a while) ...'
-& $cmake --preset windows
+# Pass the compiler explicitly: with the Ninja generator CMake otherwise
+# depends on cl.exe being discoverable through PATH alone.
+& $cmake --preset windows "-DCMAKE_C_COMPILER=$clPath" "-DCMAKE_CXX_COMPILER=$clPath"
 if ($LASTEXITCODE -ne 0) { Fail 'CMake configure failed.' }
 
 Write-Host 'Building ...'
