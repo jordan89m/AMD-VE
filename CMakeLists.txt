@@ -1057,7 +1057,11 @@ if(WIN32)
                 # InstallRequiredSystemLibraries; they live in the VC
                 # redist directory, which dependency resolution cannot
                 # find on its own (VCRUNTIME140_1.dll unresolved).
+                # sqlite3/zstd come in transitively via MIGraphX and
+                # exist in both vcpkg bin and the build dir (conflicting
+                # paths) or neither; build-windows.ps1 copies them.
                 PRE_EXCLUDE_REGEXES "api-ms-.*" "ext-ms-.*"
+                    "sqlite3\\.dll" "zstd\\.dll"
                     "[Vv][Cc][Rr][Uu][Nn][Tt][Ii][Mm][Ee].*"
                     "[Mm][Ss][Vv][Cc][Pp].*" "[Cc][Oo][Nn][Cc][Rr][Tt].*"
                     "[Vv][Cc][Oo][Mm][Pp].*"

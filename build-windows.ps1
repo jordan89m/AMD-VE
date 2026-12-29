@@ -256,6 +256,12 @@ if ($WithMigraphx) {
         $src = Join-Path $RocmPath "bin\$dll"
         if (Test-Path $src) { Copy-Item $src $stageBinEarly -Force }
     }
+    # Transitive MIGraphX deps excluded from CMake dependency
+    # resolution (conflicting vcpkg/build-dir copies); stage from vcpkg.
+    foreach ($dll in 'sqlite3.dll','zstd.dll') {
+        $src = Join-Path $Root "build-windows\vcpkg_installed\x64-windows\bin\$dll"
+        if (Test-Path $src) { Copy-Item $src $stageBinEarly -Force }
+    }
     Write-Host 'Staged MiGraphX/ROCm runtime DLLs into bin.'
 }
 
