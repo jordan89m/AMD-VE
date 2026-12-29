@@ -1023,6 +1023,7 @@ if(WIN32)
     else()
         install(TARGETS ${_AVE_WINDOWS_INSTALL_TARGETS}
             RUNTIME_DEPENDENCIES
+                DIRECTORIES "${ONNXRUNTIME_ROOT}/runtimes/win-x64/native"
                 PRE_EXCLUDE_REGEXES "api-ms-.*" "ext-ms-.*"
                 POST_EXCLUDE_REGEXES ".*[\\/][Ss]ystem32[\\/].*"
             RUNTIME DESTINATION bin

@@ -153,6 +153,9 @@ if (-not (Test-Path (Join-Path $ortNativeDir 'DirectML.dll'))) {
 }
 $env:DIRECTML_ROOT = $dmlDir
 $env:ONNXRUNTIME_ROOT = $OrtDir
+# Test/build-dir executables import onnxruntime.dll at load; vcpkg only
+# copies its own DLLs next to them, and the NuGet ORT dir is outside vcpkg.
+$env:PATH = "$ortNativeDir;$env:PATH"
 Write-Host "ONNX Runtime DirectML: $OrtDir"
 
 # --- Configure / build / test ------------------------------------------
