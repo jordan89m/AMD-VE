@@ -203,17 +203,42 @@ Write-Host "Staging install tree in $stageDir ..."
 & $cmake --install (Join-Path $Root 'build-windows') --prefix $stageDir
 if ($LASTEXITCODE -ne 0) { Fail 'CMake install failed.' }
 
-$windeployqt = Get-ChildItem -Path (Join-Path $Root 'build-windows\vcpkg_installed') `
+$vcpkgInstalled = Join-Path $Root 'build-windows\vcpkg_installed'
+$windeployqt = Get-ChildItem -Path $vcpkgInstalled `
     -Recurse -Filter 'windeployqt.exe' -ErrorAction SilentlyContinue |
     Select-Object -First 1
 $guiExe = Join-Path $stageDir 'bin\ave_gui.exe'
+$stageBin = Join-Path $stageDir 'bin'
 if ($windeployqt -and (Test-Path $guiExe)) {
     & $windeployqt.FullName --release --no-translations $guiExe
     if ($LASTEXITCODE -ne 0) {
-        Write-Host 'warning: windeployqt failed; ave_gui.exe may miss Qt plugins.' -ForegroundColor Yellow
+        Write-Host 'warning: windeployqt failed; copying Qt plugins manually.' -ForegroundColor Yellow
     }
-} elseif (Test-Path $guiExe) {
-    Write-Host 'warning: windeployqt.exe not found; ave_gui.exe may miss Qt plugins.' -ForegroundColor Yellow
+}
+# Qt DLLs land in bin via dependency resolution, but the platform
+# plugin (platforms\qwindows.dll) only comes from windeployqt, which
+# does not reliably find the vcpkg Qt layout. Without it the GUI dies
+# with "no Qt platform plugin could be initialized". Copy the plugin
+# directories from vcpkg ourselves and verify.
+if ((Test-Path $guiExe) -and
+    -not (Test-Path (Join-Path $stageBin 'platforms\qwindows.dll'))) {
+    $qwindows = Get-ChildItem -Path $vcpkgInstalled -Recurse `
+        -Filter 'qwindows.dll' -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -notmatch '\\debug\\' } |
+        Select-Object -First 1
+    if ($qwindows) {
+        $pluginsRoot = Split-Path (Split-Path $qwindows.FullName -Parent) -Parent
+        foreach ($pluginDir in 'platforms', 'styles', 'imageformats', 'iconengines') {
+            $source = Join-Path $pluginsRoot $pluginDir
+            if (Test-Path $source) {
+                Copy-Item $source (Join-Path $stageBin $pluginDir) -Recurse -Force
+            }
+        }
+    }
+}
+if ((Test-Path $guiExe) -and
+    -not (Test-Path (Join-Path $stageBin 'platforms\qwindows.dll'))) {
+    Fail 'Qt platform plugin platforms\qwindows.dll missing from staged tree; ave_gui.exe will not start.'
 }
 
 Write-Host ''
