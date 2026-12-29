@@ -29,6 +29,22 @@ fs::path tempScopedFallbackRoot() {
 
 #if defined(__linux__)
     return tempRoot / ("ave-" + std::to_string(static_cast<long long>(::geteuid())));
+#elif defined(_WIN32)
+    // %TEMP% is already per-user, but keep the root user-scoped by name
+    // as well so a shared TEMP override cannot collide between users.
+    std::string user = "user";
+    if (const char* username = std::getenv("USERNAME");
+        username != nullptr && *username != '\0') {
+        user = username;
+        for (char& ch : user) {
+            const bool safe = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+                || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-';
+            if (!safe) {
+                ch = '-';
+            }
+        }
+    }
+    return tempRoot / ("ave-" + user);
 #else
     return tempRoot / "ave";
 #endif

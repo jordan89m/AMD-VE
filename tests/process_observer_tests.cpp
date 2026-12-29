@@ -120,7 +120,10 @@ void testCaptureCommandStdoutSupportsEnvOverrides() {
         ave::process_observer::CommandResult result;
         std::string error;
 #if defined(_WIN32)
-        const std::vector<std::string> echoArgs = {"cmd", "/c", "echo", "arg-helper-ok"};
+        // cmd /c takes the whole command as one argument; separate
+        // quoted args ("echo" "arg-helper-ok") are not an internal
+        // command invocation cmd.exe accepts.
+        const std::vector<std::string> echoArgs = {"cmd", "/c", "echo arg-helper-ok"};
 #else
         const std::vector<std::string> echoArgs = {"printf", "arg-helper-ok"};
 #endif

@@ -185,12 +185,18 @@ void testBundledMiGraphXCompilerEnvOverridesPrependToolchainPaths() {
         ScopedEnvVar xdgCacheGuard("XDG_CACHE_HOME");
         ScopedEnvVar xdgDataGuard("XDG_DATA_HOME");
         ScopedEnvVar homeGuard("HOME");
+        ScopedEnvVar localAppDataGuard("LOCALAPPDATA");
+        ScopedEnvVar appDataGuard("APPDATA");
 
         unsetEnvVar("AVE_CACHE_DIR");
         unsetEnvVar("AVE_MODELS_DIR");
         unsetEnvVar("XDG_CACHE_HOME");
         unsetEnvVar("XDG_DATA_HOME");
         unsetEnvVar("HOME");
+        // On Windows LOCALAPPDATA is the primary location; unset it so
+        // this test actually exercises the temp fallback.
+        unsetEnvVar("LOCALAPPDATA");
+        unsetEnvVar("APPDATA");
 
         const auto cacheDir = ave::defaultWritableCacheDir();
         const auto modelsDir = ave::defaultWritableModelsDir();

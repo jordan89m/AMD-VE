@@ -91,7 +91,12 @@ void testProresUsesProfileOnly() {
 }
 
 void testShellJoinAndFilterChain() {
+#if defined(_WIN32)
+    // cmd.exe double-quote rules, not POSIX single-quote rules.
+    assert(ave::joinShellArgs({"-c:v", "it's"}) == "\"-c:v\" \"it's\" ");
+#else
     assert(ave::joinShellArgs({"-c:v", "it's"}) == "'-c:v' 'it'\\''s' ");
+#endif
     assert(ave::appendPixelFilters("", "format=nv12,hwupload") == "format=nv12,hwupload");
     assert(ave::appendPixelFilters("null", "format=nv12,hwupload") == "format=nv12,hwupload");
     assert(ave::appendPixelFilters("scale=1920:1080", "format=nv12,hwupload") ==
