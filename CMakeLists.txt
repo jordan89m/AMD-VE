@@ -1032,9 +1032,22 @@ if(WIN32)
         install(TARGETS ${_AVE_WINDOWS_INSTALL_TARGETS}
             RUNTIME DESTINATION bin)
     else()
+        # Dependency resolution also needs the MIGraphX/ROCm bin dirs
+        # when those backends are on (amdhip64_7.dll, migraphx_c.dll
+        # live there, outside its default search paths).
+        set(_ave_runtime_dep_dirs "${ONNXRUNTIME_ROOT}/runtimes/win-x64/native")
+        foreach(_ave_prefix IN LISTS CMAKE_PREFIX_PATH)
+            list(APPEND _ave_runtime_dep_dirs "${_ave_prefix}/bin")
+        endforeach()
+        foreach(_ave_env IN ITEMS MIGRAPHX_PATH ROCM_PATH)
+            if(DEFINED ENV{${_ave_env}} AND NOT "$ENV{${_ave_env}}" STREQUAL "")
+                list(APPEND _ave_runtime_dep_dirs "$ENV{${_ave_env}}/bin")
+            endif()
+        endforeach()
+        list(REMOVE_DUPLICATES _ave_runtime_dep_dirs)
         install(TARGETS ${_AVE_WINDOWS_INSTALL_TARGETS}
             RUNTIME_DEPENDENCIES
-                DIRECTORIES "${ONNXRUNTIME_ROOT}/runtimes/win-x64/native"
+                DIRECTORIES ${_ave_runtime_dep_dirs}
                 # MSVC runtime DLLs are bundled separately below via
                 # InstallRequiredSystemLibraries; they live in the VC
                 # redist directory, which dependency resolution cannot
