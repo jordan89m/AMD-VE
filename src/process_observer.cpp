@@ -622,6 +622,14 @@ bool runCommandArgs(
     }();
     const bool isBatch = loweredProgram.ends_with(".bat")
         || loweredProgram.ends_with(".cmd");
+    // cmd.exe does not parse its command line with C-runtime rules:
+    // quoting every argv element ("cmd.exe" "/c" "echo hi") makes the
+    // /c switch and internal commands unrecognizable and the command
+    // fails. Route cmd through the same /S /C "<command>" form used
+    // for shell strings, joining the remaining argv elements back
+    // into one command (a leading /c or /C is consumed).
+    const bool isCmd = loweredProgram == "cmd" || loweredProgram == "cmd.exe"
+        || loweredProgram.ends_with("\\cmd.exe");
 
     std::string commandLine;
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -632,7 +640,31 @@ bool runCommandArgs(
     }
 
     WindowsChild child;
-    if (isBatch) {
+    if (isCmd) {
+        std::size_t first = 1;
+        if (args.size() > 1 && (args[1] == "/c" || args[1] == "/C")) {
+            first = 2;
+        }
+        std::string inner;
+        for (std::size_t i = first; i < args.size(); ++i) {
+            if (i > first) {
+                inner.push_back(' ');
+            }
+            // A lone remaining element is already a whole command;
+            // with several, quote only elements cmd would split.
+            inner += (args.size() - first == 1
+                          || args[i].find_first_of(" \t\"&|<>^") == std::string::npos)
+                ? args[i]
+                : quoteShellArg(args[i]);
+        }
+        const std::wstring interpreter = windowsCommandInterpreter();
+        const std::wstring wideCommandLine = L"\"" + interpreter + L"\" /S /C \""
+            + platform::utf8ToWide(inner) + L"\"";
+        if (!startWindowsChild(interpreter, wideCommandLine, envOverrides,
+                               /*mergeStderr=*/true, child, error)) {
+            return false;
+        }
+    } else if (isBatch) {
         const std::wstring interpreter = windowsCommandInterpreter();
         const std::wstring wideCommandLine = L"\"" + interpreter + L"\" /S /C \""
             + platform::utf8ToWide(commandLine) + L"\"";

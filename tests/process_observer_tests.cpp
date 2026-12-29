@@ -129,6 +129,11 @@ void testCaptureCommandStdoutSupportsEnvOverrides() {
 #endif
         check(ave::process_observer::runCommandArgs(echoArgs, result, error),
             "runCommandArgs should launch a simple argv-based command");
+        if (result.exitCode != 0) {
+            std::cerr << "runCommandArgs exitCode=" << result.exitCode
+                      << " output=[" << result.mergedOutput << "] error=["
+                      << error << "]\n";
+        }
         check(result.exitCode == 0,
             "runCommandArgs should preserve successful exit codes");
         check(ave::process_observer::trimOutput(result.mergedOutput) == "arg-helper-ok",
@@ -149,6 +154,11 @@ void testCaptureCommandStdoutSupportsEnvOverrides() {
               result,
               error),
             "env-aware runCommandArgs should launch the command");
+        if (result.exitCode != 0) {
+            std::cerr << "env-aware runCommandArgs exitCode=" << result.exitCode
+                      << " output=[" << result.mergedOutput << "] error=["
+                      << error << "]\n";
+        }
         check(result.exitCode == 0,
             "env-aware runCommandArgs should preserve the exit code");
         check(result.mergedOutput.find("AVE_PROCESS_OBSERVER_ARG_ENV=argv-env-ok") != std::string::npos,
