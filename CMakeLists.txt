@@ -1053,6 +1053,22 @@ if(WIN32)
             install(PROGRAMS "${_ave_tool}" DESTINATION bin)
         endif()
     endforeach()
+    # The bundled ffmpeg/ffprobe CLI need the full FFmpeg DLL set
+    # (avdevice/avfilter/postproc included), but RUNTIME_DEPENDENCIES
+    # above only resolves what the ave targets link, which excludes
+    # avdevice -- the GUI then errors "avdevice-61.dll not found" on
+    # its first ffmpeg shell-out. Install the CLI's sibling DLLs.
+    if(AVE_FFMPEG_CLI_EXECUTABLE AND EXISTS "${AVE_FFMPEG_CLI_EXECUTABLE}")
+        get_filename_component(_ave_ffmpeg_cli_dir
+            "${AVE_FFMPEG_CLI_EXECUTABLE}" DIRECTORY)
+        file(GLOB _ave_ffmpeg_dlls
+            "${_ave_ffmpeg_cli_dir}/av*.dll"
+            "${_ave_ffmpeg_cli_dir}/sw*.dll"
+            "${_ave_ffmpeg_cli_dir}/postproc*.dll")
+        if(_ave_ffmpeg_dlls)
+            install(FILES ${_ave_ffmpeg_dlls} DESTINATION bin)
+        endif()
+    endif()
 else()
 
 set(AVE_INSTALL_DOC_DIR "${CMAKE_INSTALL_DATADIR}/doc/amd-video-enhancer")
