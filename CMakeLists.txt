@@ -1024,10 +1024,21 @@ if(WIN32)
         install(TARGETS ${_AVE_WINDOWS_INSTALL_TARGETS}
             RUNTIME_DEPENDENCIES
                 DIRECTORIES "${ONNXRUNTIME_ROOT}/runtimes/win-x64/native"
+                # MSVC runtime DLLs are bundled separately below via
+                # InstallRequiredSystemLibraries; they live in the VC
+                # redist directory, which dependency resolution cannot
+                # find on its own (VCRUNTIME140_1.dll unresolved).
                 PRE_EXCLUDE_REGEXES "api-ms-.*" "ext-ms-.*"
+                    "[Vv][Cc][Rr][Uu][Nn][Tt][Ii][Mm][Ee].*"
+                    "[Mm][Ss][Vv][Cc][Pp].*" "[Cc][Oo][Nn][Cc][Rr][Tt].*"
+                    "[Vv][Cc][Oo][Mm][Pp].*"
                 POST_EXCLUDE_REGEXES ".*[\\/][Ss]ystem32[\\/].*"
             RUNTIME DESTINATION bin
         )
+        # Bundle the MSVC runtime next to the executables so the
+        # staged tree runs on machines without the VC redistributable.
+        set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION bin)
+        include(InstallRequiredSystemLibraries)
     endif()
     if(ONNXRUNTIME_RUNTIME_DLLS)
         install(FILES ${ONNXRUNTIME_RUNTIME_DLLS} DESTINATION bin)
