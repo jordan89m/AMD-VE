@@ -161,11 +161,14 @@ if ($Clean -and (Test-Path (Join-Path $Root 'build-windows'))) {
 }
 
 # A configure that failed before finding a compiler leaves a cache with
-# CMAKE_CXX_COMPILER-NOTFOUND; drop it so detection runs again.
+# CMAKE_CXX_COMPILER-NOTFOUND, and a cache created without the vcpkg
+# toolchain never picks it up on reconfigure (so FFmpeg/Qt/NCNN are not
+# found). Drop either kind of stale cache so configure starts clean.
 $cacheFile = Join-Path $Root 'build-windows\CMakeCache.txt'
 if ((Test-Path $cacheFile) -and
-    (Select-String -Path $cacheFile -Pattern 'CMAKE_CXX_COMPILER:.*NOTFOUND' -Quiet)) {
-    Write-Host 'Removing stale CMake cache (compiler was not found last run) ...'
+    ((Select-String -Path $cacheFile -Pattern 'CMAKE_CXX_COMPILER:.*NOTFOUND' -Quiet) -or
+     -not (Select-String -Path $cacheFile -Pattern 'CMAKE_TOOLCHAIN_FILE:.*vcpkg\.cmake' -Quiet))) {
+    Write-Host 'Removing stale CMake cache (no compiler or no vcpkg toolchain last run) ...'
     Remove-Item -Force $cacheFile
     Remove-Item -Recurse -Force (Join-Path $Root 'build-windows\CMakeFiles') -ErrorAction SilentlyContinue
 }

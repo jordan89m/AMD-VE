@@ -39,10 +39,12 @@ reference target.
 - ~10 GB free disk for the vcpkg build tree on first configure
 
 Dependencies are declared in `vcpkg.json` (FFmpeg with AMF/Vulkan/
-x264/x265/SVT-AV1, curl, NCNN+Vulkan, Qt 6 Widgets, Vulkan
+x264/x265/libaom, curl, NCNN+Vulkan, Qt 6 Widgets, Vulkan
 headers/loader). FFmpeg is pinned to 7.1.2, the API generation the
-code targets. Note the x264/x265 features make the resulting FFmpeg
-GPL-licensed.
+code targets; that port revision has no `network` or `svt-av1`
+features, so the GUI's SVT-AV1 encoder option is unavailable in the
+Windows build (AV1 via libaom still works). Note the x264/x265
+features make the resulting FFmpeg GPL-licensed.
 
 ONNX Runtime is the exception: vcpkg's `onnxruntime` port has no
 DirectML feature, so the build uses the
