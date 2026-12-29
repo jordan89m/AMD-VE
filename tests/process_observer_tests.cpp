@@ -235,6 +235,11 @@ void testResolveCommandPathAndSummarizeDiagnostics() {
           "resolveCommandPath should reject empty command names");
 
     const auto shPath = ave::process_observer::resolveCommandPath(kShellName);
+    if (!shPath.has_value()) {
+        const char* pathEnv = std::getenv("PATH");
+        std::cerr << "resolveCommandPath(" << kShellName << ") failed; PATH=["
+                  << (pathEnv != nullptr ? pathEnv : "<unset>") << "]\n";
+    }
     check(shPath.has_value(), "resolveCommandPath should find commands from PATH");
     check(!shPath->empty(), "resolved command path should not be empty");
     check(ave::process_observer::summarizeDiagnostics({}) == "",

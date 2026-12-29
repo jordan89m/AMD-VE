@@ -352,6 +352,19 @@ std::optional<std::filesystem::path> resolveCommandPath(const std::string& cmd) 
                 start = end + 1;
             }
         }
+#if defined(_WIN32)
+        // System tools (cmd.exe above all) must resolve even when the
+        // inherited PATH is minimal or lacks System32, e.g. under a
+        // developer-shell environment import.
+        if (!resolved.has_value()) {
+            wchar_t systemDir[MAX_PATH] = {};
+            const UINT length = ::GetSystemDirectoryW(systemDir, MAX_PATH);
+            if (length > 0 && length < MAX_PATH) {
+                resolved = findInDirectory(
+                    std::filesystem::path(std::wstring(systemDir, length)), cmd);
+            }
+        }
+#endif
     }
 
     {
