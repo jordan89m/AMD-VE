@@ -114,16 +114,20 @@ if ($env:VCPKG_ROOT -and (Test-Path (Join-Path $env:VCPKG_ROOT 'scripts\buildsys
 
 # --- ONNX Runtime DirectML (NuGet) -------------------------------------
 function Get-NuGetPackage($Id, $Version, $Destination) {
-    if (Test-Path $Destination) { return }
+    # A previous failed run can leave an empty destination behind; only
+    # skip the download when extraction actually produced files.
+    if ((Test-Path $Destination) -and
+        (Get-ChildItem $Destination -Force | Select-Object -First 1)) { return }
     $lowerId = $Id.ToLowerInvariant()
     $url = "https://api.nuget.org/v3-flatcontainer/$lowerId/$Version/$lowerId.$Version.nupkg"
-    $nupkg = Join-Path $DepsDir "$lowerId.$Version.nupkg"
+    # A .nupkg is a zip archive, but Expand-Archive only accepts a .zip
+    # extension, so download under a .zip name.
+    $archive = Join-Path $DepsDir "$lowerId.$Version.zip"
     New-Item -ItemType Directory -Force $DepsDir | Out-Null
     Write-Host "Downloading $Id $Version from NuGet ..."
-    Invoke-WebRequest -Uri $url -OutFile $nupkg
+    Invoke-WebRequest -Uri $url -OutFile $archive
     New-Item -ItemType Directory -Force $Destination | Out-Null
-    # A .nupkg is a zip archive.
-    Expand-Archive -Path $nupkg -DestinationPath $Destination -Force
+    Expand-Archive -Path $archive -DestinationPath $Destination -Force
 }
 
 Get-NuGetPackage 'Microsoft.ML.OnnxRuntime.DirectML' $OrtVersion $OrtDir
