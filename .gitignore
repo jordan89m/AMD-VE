@@ -26,3 +26,8 @@ __pycache__/
 /full_audit.py
 /strict_audit.py
 /update_chart.py
+
+# Windows build (build-windows.ps1 / CMake preset)
+/build-windows/
+/deps/
+vcpkg_installed/

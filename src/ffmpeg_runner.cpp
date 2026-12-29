@@ -28,6 +28,17 @@
 #  include <sys/wait.h>
 #  include <unistd.h>
 #endif
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#  include <io.h>
+#  include <fcntl.h>
+#endif
 #ifdef __linux__
 #  include <sys/prctl.h>
 // close_range() is in glibc from 2.34. A preprocessor condition has to be
@@ -41,6 +52,7 @@
 
 #include "ave/backend.hpp"
 #include "ave/encoder_args.hpp"
+#include "ave/platform.hpp"
 #include "ave/process_observer.hpp"
 #include "ave/stage.hpp"
 #include "ave/types.hpp"
@@ -75,7 +87,7 @@ fs::path tempBaseDirectory() {
     std::error_code ec;
     fs::path base = fs::temp_directory_path(ec);
     if (ec || base.empty()) {
-        return fs::path("/tmp");
+        return platform::tempDirectory();
     }
     return base;
 }
@@ -159,49 +171,11 @@ std::optional<fs::path> createSecureTempDirectory(const fs::path& baseDir,
 }
 
 bool commandInPath(const std::string& command) {
-    const char* pathEnv = std::getenv("PATH");
-    if (pathEnv == nullptr) {
-        return false;
-    }
-
-    const std::string path(pathEnv);
-    std::size_t start = 0;
-    while (start <= path.size()) {
-        std::size_t end = path.find(':', start);
-        if (end == std::string::npos) {
-            end = path.size();
-        }
-        const std::string dir = path.substr(start, end - start);
-        if (!dir.empty()) {
-            std::error_code ec;
-            const auto candidate = std::filesystem::path(dir) / command;
-            if (std::filesystem::exists(candidate, ec)
-#if defined(__unix__)
-                && ::access(candidate.c_str(), X_OK) == 0
-#endif
-            ) {
-                return true;
-            }
-        }
-        if (end == path.size()) {
-            break;
-        }
-        start = end + 1;
-    }
-    return false;
+    return process_observer::commandInPath(command);
 }
 
 std::string quoteArg(const std::string& value) {
-    std::string out = "'";
-    for (const char ch : value) {
-        if (ch == '\'') {
-            out += "'\\''";
-        } else {
-            out.push_back(ch);
-        }
-    }
-    out.push_back('\'');
-    return out;
+    return platform::quoteShellArg(value);
 }
 
 std::string trim(const std::string& input) {
@@ -226,7 +200,7 @@ std::string toLower(std::string value) {
 }
 
 std::optional<std::string> captureCommandStdout(const std::string& cmd, int& exitCode) {
-    FILE* pipe = popen(cmd.c_str(), "r");
+    FILE* pipe = platform::popenShell(cmd, /*writeMode=*/false);
     if (pipe == nullptr) {
         exitCode = -1;
         return std::nullopt;
@@ -242,7 +216,7 @@ std::optional<std::string> captureCommandStdout(const std::string& cmd, int& exi
         output.append(buffer.data(), bytes);
     }
 
-    exitCode = process_observer::normalizeShellExitCode(pclose(pipe));
+    exitCode = process_observer::normalizeShellExitCode(platform::pcloseShell(pipe));
     return output;
 }
 
@@ -255,7 +229,7 @@ std::int64_t countFrames(const std::string& inputPath) {
         const std::string cmd =
             "ffprobe -v error -select_streams v:0 "
             "-show_entries stream=nb_frames -of csv=p=0 " +
-            quoteArg(inputPath) + " 2>/dev/null";
+            quoteArg(inputPath) + " 2>" + platform::nullDevicePath();
         int ec = 0;
         const auto out = captureCommandStdout(cmd, ec);
         if (out.has_value()) {
@@ -269,7 +243,7 @@ std::int64_t countFrames(const std::string& inputPath) {
         const std::string cmd =
             "ffprobe -v error -select_streams v:0 "
             "-show_entries stream=duration,avg_frame_rate -of csv=p=0 " +
-            quoteArg(inputPath) + " 2>/dev/null";
+            quoteArg(inputPath) + " 2>" + platform::nullDevicePath();
         int ec = 0;
         const auto out = captureCommandStdout(cmd, ec);
         if (out.has_value()) {
@@ -399,6 +373,100 @@ int finishPipedCommand(PipedCommand& child) {
 }
 #endif
 
+
+#ifdef _WIN32
+// Windows counterpart of the Unix PipedCommand above: cmd.exe runs the
+// command with stdout on a pipe. The process id is cmd.exe's; pause and
+// cancel act on the whole tree so ffmpeg itself is reached.
+struct PipedCommand {
+    FILE* out = nullptr;
+    long pid = -1;
+    HANDLE process = nullptr;
+};
+
+bool startPipedCommand(const std::string& command, PipedCommand& child) {
+    SECURITY_ATTRIBUTES security{};
+    security.nLength = sizeof(security);
+    security.bInheritHandle = TRUE;
+    HANDLE readPipe = nullptr;
+    HANDLE writePipe = nullptr;
+    if (!::CreatePipe(&readPipe, &writePipe, &security, 0)) {
+        return false;
+    }
+    ::SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nullInput = ::CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ,
+                                     &security, OPEN_EXISTING, 0, nullptr);
+
+    wchar_t comSpec[MAX_PATH] = {};
+    const DWORD comSpecSize =
+        ::GetEnvironmentVariableW(L"ComSpec", comSpec, MAX_PATH);
+    const std::wstring interpreter =
+        (comSpecSize > 0 && comSpecSize < MAX_PATH)
+            ? std::wstring(comSpec, comSpecSize)
+            : std::wstring(L"cmd.exe");
+    // /S /C "..." makes cmd.exe strip only the outer quotes, so a
+    // quoted program path at the start of the command survives.
+    std::wstring commandLine = L"\"" + interpreter + L"\" /S /C \""
+        + platform::utf8ToWide(command) + L"\"";
+
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdOutput = writePipe;
+    startup.hStdError = ::GetStdHandle(STD_ERROR_HANDLE);
+    startup.hStdInput = nullInput != INVALID_HANDLE_VALUE
+        ? nullInput
+        : ::GetStdHandle(STD_INPUT_HANDLE);
+
+    PROCESS_INFORMATION processInfo{};
+    const BOOL created = ::CreateProcessW(
+        interpreter.c_str(), commandLine.data(), nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW, nullptr, nullptr, &startup, &processInfo);
+    ::CloseHandle(writePipe);
+    if (nullInput != INVALID_HANDLE_VALUE && nullInput != nullptr) {
+        ::CloseHandle(nullInput);
+    }
+    if (!created) {
+        ::CloseHandle(readPipe);
+        return false;
+    }
+    ::CloseHandle(processInfo.hThread);
+
+    const int fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(readPipe),
+                                     _O_RDONLY | _O_BINARY);
+    child.out = fd >= 0 ? ::_fdopen(fd, "rb") : nullptr;
+    if (child.out == nullptr) {
+        if (fd >= 0) {
+            ::_close(fd);
+        } else {
+            ::CloseHandle(readPipe);
+        }
+        ::TerminateProcess(processInfo.hProcess, 1);
+        ::WaitForSingleObject(processInfo.hProcess, INFINITE);
+        ::CloseHandle(processInfo.hProcess);
+        return false;
+    }
+    child.pid = static_cast<long>(processInfo.dwProcessId);
+    child.process = processInfo.hProcess;
+    return true;
+}
+
+// Closes the pipe and returns the command's exit code.
+int finishPipedCommand(PipedCommand& child) {
+    ::fclose(child.out);
+    child.out = nullptr;
+    ::WaitForSingleObject(child.process, INFINITE);
+    DWORD exitCode = 0;
+    const bool haveExitCode =
+        ::GetExitCodeProcess(child.process, &exitCode) != FALSE;
+    ::CloseHandle(child.process);
+    child.process = nullptr;
+    // Match the Unix wait-status convention the caller normalizes:
+    // normalizeShellExitCode passes plain codes through on Windows.
+    return haveExitCode ? static_cast<int>(exitCode) : -1;
+}
+#endif
+
 // Run an ffmpeg command that includes "-progress -" (writes key=value
 // progress to stdout). stderr is captured to a temp file so full error
 // details are preserved and surfaced when the command fails.
@@ -421,13 +489,17 @@ bool runFfmpegWithProgress(
     std::string fullCmd = cmd + " 2>" + quoteArg(errTmp);
     std::cout << "[cmd] " << stepName << ": " << cmd << std::endl;
 
-#ifdef __unix__
+#if defined(__unix__) || defined(_WIN32)
     // With "exec" the shell becomes ffmpeg, so the child's process id is
-    // ffmpeg's and signals sent to it pause or end ffmpeg itself.
+    // ffmpeg's and signals sent to it pause or end ffmpeg itself. On
+    // Windows there is no exec; pause/cancel act on the cmd.exe process
+    // tree instead, which reaches ffmpeg as its child.
     const bool childIsFfmpeg = cmd.rfind("ffmpeg ", 0) == 0;
+#ifdef __unix__
     if (childIsFfmpeg) {
         fullCmd = "exec " + fullCmd;
     }
+#endif
     PipedCommand child;
     if (!startPipedCommand(fullCmd, child)) {
         error = stepName + " could not be started.";
@@ -436,10 +508,10 @@ bool runFfmpegWithProgress(
         return false;
     }
     FILE* pipe = child.out;
-    const pid_t childPid = childIsFfmpeg ? child.pid : -1;
+    const long childPid = childIsFfmpeg ? static_cast<long>(child.pid) : -1;
 #else
     (void)pauseFlag;  // pausing needs the child's process id
-    FILE* pipe = popen(fullCmd.c_str(), "r");
+    FILE* pipe = platform::popenShell(fullCmd, /*writeMode=*/false);
     if (!pipe) {
         error = stepName + " could not be started (popen failed).";
         std::error_code rmEc;
@@ -456,22 +528,22 @@ bool runFfmpegWithProgress(
     };
     while (fgets(buf, sizeof(buf), pipe)) {
         std::string line = trim(std::string(buf));
-#ifdef __unix__
+#if defined(__unix__) || defined(_WIN32)
         // Paused: stop ffmpeg itself until the pause ends or the job is
         // cancelled. Not reading its progress would not hold it back.
         if (childPid > 0 && pauseFlag != nullptr && pauseFlag->load(std::memory_order_relaxed)) {
-            ::kill(childPid, SIGSTOP);
+            platform::suspendProcessTree(childPid);
             while (pauseFlag->load(std::memory_order_relaxed) && !cancelRequested()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
-            ::kill(childPid, SIGCONT);
+            platform::resumeProcessTree(childPid);
         }
 #endif
         if (cancelRequested()) {
             cancelled = true;
-#ifdef __unix__
+#if defined(__unix__) || defined(_WIN32)
             if (childPid > 0) {
-                ::kill(childPid, SIGTERM);
+                platform::terminateProcessTree(childPid);
             }
 #endif
             break;
@@ -492,10 +564,10 @@ bool runFfmpegWithProgress(
             if (taskCb) taskCb(1.0f, stepName + " \u2013 complete");
         }
     }
-#ifdef __unix__
+#if defined(__unix__) || defined(_WIN32)
     const int ret = process_observer::normalizeShellExitCode(finishPipedCommand(child));
 #else
-    const int ret = process_observer::normalizeShellExitCode(pclose(pipe));
+    const int ret = process_observer::normalizeShellExitCode(platform::pcloseShell(pipe));
 #endif
 
     if (cancelled) {

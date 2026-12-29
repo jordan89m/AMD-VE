@@ -1,0 +1,195 @@
+<#
+.SYNOPSIS
+  Build AMD Video Enhancer on Windows (Vulkan/NCNN + DirectML).
+
+.DESCRIPTION
+  Checks prerequisites, fetches the pinned ONNX Runtime DirectML NuGet
+  package (vcpkg has no DirectML build of ONNX Runtime), configures
+  with the "windows" CMake preset (vcpkg manifest in vcpkg.json),
+  builds, runs the headless tests, and stages an install tree under
+  dist\amd-video-enhancer-windows with Qt deployed.
+
+  Prerequisites (see docs/WINDOWS.md):
+    - Visual Studio 2022 with the "Desktop development with C++" workload
+    - CMake 3.21+ and Ninja (both ship with Visual Studio)
+    - git
+    - Vulkan SDK (for glslc.exe, used by the Vulkan Compute backend)
+    - AMD Adrenalin driver (Vulkan + AMF + DirectML on the GPU)
+
+  vcpkg is taken from $env:VCPKG_ROOT when set; otherwise a checkout
+  under .\deps\vcpkg is cloned and bootstrapped on first run.
+#>
+[CmdletBinding()]
+param(
+    [switch]$SkipTests,
+    [switch]$Clean
+)
+
+$ErrorActionPreference = 'Stop'
+$Root = $PSScriptRoot
+Set-Location $Root
+
+$OrtVersion = '1.24.4'
+$DirectMlVersion = '1.15.4'
+$DepsDir = Join-Path $Root 'deps'
+$OrtDir = Join-Path $DepsDir "onnxruntime-directml-$OrtVersion"
+
+function Fail($Message) {
+    Write-Host "error: $Message" -ForegroundColor Red
+    exit 1
+}
+
+function Find-Tool($Name, $Fallbacks) {
+    $cmd = Get-Command $Name -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    foreach ($candidate in $Fallbacks) {
+        if ($candidate -and (Test-Path $candidate)) { return $candidate }
+    }
+    return $null
+}
+
+# --- Visual Studio / MSVC environment ---------------------------------
+$vswhere = Join-Path ${env:ProgramFiles(x86)} `
+    'Microsoft Visual Studio\Installer\vswhere.exe'
+if (-not (Test-Path $vswhere)) {
+    Fail 'Visual Studio 2022 not found (vswhere.exe missing). Install VS 2022 with the "Desktop development with C++" workload.'
+}
+$vsPath = & $vswhere -latest -products * `
+    -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+    -property installationPath
+if (-not $vsPath) {
+    Fail 'No Visual Studio install with the C++ x64 toolset was found.'
+}
+Write-Host "Visual Studio: $vsPath"
+
+# Import the x64 developer environment (cl.exe, INCLUDE, LIB, ...).
+$vsDevCmd = Join-Path $vsPath 'Common7\Tools\VsDevCmd.bat'
+$envDump = & cmd.exe /c "`"$vsDevCmd`" -arch=x64 -host_arch=x64 >nul 2>&1 && set"
+foreach ($line in $envDump) {
+    if ($line -match '^([^=]+)=(.*)$') {
+        [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+    }
+}
+if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+    Fail 'cl.exe is not on PATH after loading the VS developer environment.'
+}
+
+$cmake = Find-Tool 'cmake.exe' @(
+    (Join-Path $vsPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'))
+if (-not $cmake) { Fail 'cmake.exe not found. Install CMake 3.21+ or the VS CMake component.' }
+$ninja = Find-Tool 'ninja.exe' @(
+    (Join-Path $vsPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe'))
+if (-not $ninja) { Fail 'ninja.exe not found. Install Ninja (winget install Ninja-build.Ninja) or the VS CMake component.' }
+# The preset invokes the generator by name, so make sure both are on PATH.
+$env:PATH = "$(Split-Path $cmake);$(Split-Path $ninja);$env:PATH"
+Write-Host "CMake: $cmake"
+Write-Host "Ninja: $ninja"
+
+if ($env:VULKAN_SDK) {
+    Write-Host "Vulkan SDK: $env:VULKAN_SDK"
+    $env:PATH = "$env:VULKAN_SDK\Bin;$env:PATH"
+} else {
+    Write-Host 'warning: VULKAN_SDK is not set. The build works without it, but the Vulkan Compute backend needs glslc.exe from the Vulkan SDK at runtime.' -ForegroundColor Yellow
+}
+
+# --- vcpkg -------------------------------------------------------------
+if ($env:VCPKG_ROOT -and (Test-Path (Join-Path $env:VCPKG_ROOT 'scripts\buildsystems\vcpkg.cmake'))) {
+    Write-Host "vcpkg: $env:VCPKG_ROOT"
+} else {
+    $vcpkgDir = Join-Path $DepsDir 'vcpkg'
+    if (-not (Test-Path (Join-Path $vcpkgDir 'vcpkg.exe'))) {
+        if (-not (Get-Command git.exe -ErrorAction SilentlyContinue)) {
+            Fail 'git.exe not found and VCPKG_ROOT is not set. Install git or set VCPKG_ROOT to an existing vcpkg checkout.'
+        }
+        Write-Host "Cloning vcpkg into $vcpkgDir ..."
+        New-Item -ItemType Directory -Force $DepsDir | Out-Null
+        git clone --depth 1 https://github.com/microsoft/vcpkg.git $vcpkgDir
+        if ($LASTEXITCODE -ne 0) { Fail 'git clone of vcpkg failed.' }
+        & (Join-Path $vcpkgDir 'bootstrap-vcpkg.bat') -disableMetrics
+        if ($LASTEXITCODE -ne 0) { Fail 'vcpkg bootstrap failed.' }
+    }
+    $env:VCPKG_ROOT = $vcpkgDir
+    Write-Host "vcpkg: $env:VCPKG_ROOT"
+}
+
+# --- ONNX Runtime DirectML (NuGet) -------------------------------------
+function Get-NuGetPackage($Id, $Version, $Destination) {
+    if (Test-Path $Destination) { return }
+    $lowerId = $Id.ToLowerInvariant()
+    $url = "https://api.nuget.org/v3-flatcontainer/$lowerId/$Version/$lowerId.$Version.nupkg"
+    $nupkg = Join-Path $DepsDir "$lowerId.$Version.nupkg"
+    New-Item -ItemType Directory -Force $DepsDir | Out-Null
+    Write-Host "Downloading $Id $Version from NuGet ..."
+    Invoke-WebRequest -Uri $url -OutFile $nupkg
+    New-Item -ItemType Directory -Force $Destination | Out-Null
+    # A .nupkg is a zip archive.
+    Expand-Archive -Path $nupkg -DestinationPath $Destination -Force
+}
+
+Get-NuGetPackage 'Microsoft.ML.OnnxRuntime.DirectML' $OrtVersion $OrtDir
+$ortNativeDir = Join-Path $OrtDir 'runtimes\win-x64\native'
+if (-not (Test-Path (Join-Path $ortNativeDir 'onnxruntime.dll'))) {
+    Fail "onnxruntime.dll not found under $ortNativeDir after extracting the NuGet package."
+}
+# The ORT package does not bundle DirectML.dll, and its
+# dml_provider_factory.h needs DirectML.h, so the DirectML
+# redistributable package is always fetched as well.
+$dmlDir = Join-Path $DepsDir "directml-$DirectMlVersion"
+Get-NuGetPackage 'Microsoft.AI.DirectML' $DirectMlVersion $dmlDir
+if (-not (Test-Path (Join-Path $ortNativeDir 'DirectML.dll'))) {
+    $dmlDll = Join-Path $dmlDir 'bin\x64-win\DirectML.dll'
+    if (-not (Test-Path $dmlDll)) { Fail "DirectML.dll not found in the Microsoft.AI.DirectML $DirectMlVersion package." }
+    Copy-Item $dmlDll $ortNativeDir
+}
+$env:DIRECTML_ROOT = $dmlDir
+$env:ONNXRUNTIME_ROOT = $OrtDir
+Write-Host "ONNX Runtime DirectML: $OrtDir"
+
+# --- Configure / build / test ------------------------------------------
+if ($Clean -and (Test-Path (Join-Path $Root 'build-windows'))) {
+    Remove-Item -Recurse -Force (Join-Path $Root 'build-windows')
+}
+
+Write-Host 'Configuring (vcpkg will build FFmpeg/Qt/NCNN on first run; this takes a while) ...'
+& $cmake --preset windows
+if ($LASTEXITCODE -ne 0) { Fail 'CMake configure failed.' }
+
+Write-Host 'Building ...'
+& $cmake --build --preset windows
+if ($LASTEXITCODE -ne 0) { Fail 'Build failed.' }
+
+if (-not $SkipTests) {
+    Write-Host 'Running tests ...'
+    Push-Location (Join-Path $Root 'build-windows')
+    try {
+        & ctest --output-on-failure
+        if ($LASTEXITCODE -ne 0) { Fail 'Tests failed.' }
+    } finally {
+        Pop-Location
+    }
+}
+
+# --- Stage install tree -------------------------------------------------
+$stageDir = Join-Path $Root 'dist\amd-video-enhancer-windows'
+Write-Host "Staging install tree in $stageDir ..."
+& $cmake --install (Join-Path $Root 'build-windows') --prefix $stageDir
+if ($LASTEXITCODE -ne 0) { Fail 'CMake install failed.' }
+
+$windeployqt = Get-ChildItem -Path (Join-Path $Root 'build-windows\vcpkg_installed') `
+    -Recurse -Filter 'windeployqt.exe' -ErrorAction SilentlyContinue |
+    Select-Object -First 1
+$guiExe = Join-Path $stageDir 'bin\ave_gui.exe'
+if ($windeployqt -and (Test-Path $guiExe)) {
+    & $windeployqt.FullName --release --no-translations $guiExe
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host 'warning: windeployqt failed; ave_gui.exe may miss Qt plugins.' -ForegroundColor Yellow
+    }
+} elseif (Test-Path $guiExe) {
+    Write-Host 'warning: windeployqt.exe not found; ave_gui.exe may miss Qt plugins.' -ForegroundColor Yellow
+}
+
+Write-Host ''
+Write-Host 'Build complete. Try it with:'
+Write-Host "  $stageDir\bin\ave.exe --list-backends"
+Write-Host "  $stageDir\bin\ave_gui.exe"
+Write-Host 'DirectML should report ready on an AMD GPU with a current Adrenalin driver.'

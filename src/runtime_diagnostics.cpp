@@ -142,6 +142,11 @@ std::string detectAmdGpuArch() {
             return std::string(props.gcnArchName);
         }
 #endif
+#if defined(_WIN32)
+        // rocminfo is a Linux ROCm tool; the Windows backends
+        // (DirectML/Vulkan/NCNN) do not need a gfx target string.
+        return std::string("unknown");
+#else
         int exitCode = 0;
         const auto rocminfoOutput = process_observer::captureCommandStdout(
             "rocminfo 2>/dev/null | grep -m1 'gfx[0-9]' | tr -s ' ' | cut -d' ' -f2",
@@ -153,6 +158,7 @@ std::string detectAmdGpuArch() {
             }
         }
         return std::string("unknown");
+#endif
     }();
     return cached;
 }
@@ -387,6 +393,13 @@ RuntimeDiagnosticsReport collectRuntimeDiagnostics() {
 }
 
 std::string RuntimeDiagnosticsReport::summary() const {
+#if defined(_WIN32)
+    // The checks below probe the Linux ROCm/MiGraphX stack, which does
+    // not exist on Windows; say so instead of reporting it as broken.
+    return "ROCm/MiGraphX diagnostics are Linux-only. On Windows the "
+           "inference paths are DirectML, Vulkan Compute and NCNN Vulkan "
+           "(see --list-backends).";
+#else
     if (migraphxReady) {
         return "ROCm and MiGraphX look ready for the preferred AMD execution path.";
     }
@@ -397,6 +410,7 @@ std::string RuntimeDiagnosticsReport::summary() const {
         return "MiGraphX and ROCm/HIP fallback are not fully ready; Vulkan/NCNN fallback should remain available.";
     }
     return "MiGraphX, ROCm/HIP fallback, and Vulkan fallback all look incomplete.";
+#endif
 }
 
 std::string RuntimeDiagnosticsReport::detailedText(const bool includeRemediation) const {

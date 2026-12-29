@@ -20,6 +20,7 @@
 #include "ave/filter_catalog.hpp"
 #include "ave/frame_io.hpp"
 #include "ave/encoder_args.hpp"
+#include "ave/platform.hpp"
 #include "ave/process_observer.hpp"
 #include "ave/process_progress.hpp"
 #include "ave/stage.hpp"
@@ -61,11 +62,31 @@ std::string quotePyString(const std::string& value) {
     return out;
 }
 
+
+std::string tempBasePath(const std::string& prefix) {
+    return (platform::tempDirectory() / prefix).string();
+}
+
+// vspipe | ffmpeg as one shell command. Linux wraps it in bash for
+// pipefail so a vspipe failure is not masked by ffmpeg exiting cleanly
+// on EOF; cmd.exe has no pipefail, so on Windows the pipeline reports
+// ffmpeg's exit code and vspipe errors surface in the merged output.
+std::string pipelineShellCommand(const std::string& producer,
+                                 const std::string& consumer) {
+#if defined(_WIN32)
+    return producer + " | " + consumer + " 2>&1";
+#else
+    const std::string pipeline = "{ set -o pipefail; " + producer +
+                                 " | " + consumer + "; } 2>&1";
+    return "bash -lc " + process_observer::quoteShellArg(pipeline);
+#endif
+}
+
 bool runProbeScriptVS(const std::string& scriptName,
                       const std::string& scriptBody,
                       const std::string& successReason,
                       std::string& reason) {
-    const std::string probePath = "/tmp/ave_vs_probe_" +
+    const std::string probePath = tempBasePath("ave_vs_probe_") +
         std::to_string(static_cast<unsigned long long>(std::hash<std::string>{}(scriptName))) +
         ".vpy";
     {
@@ -79,7 +100,7 @@ bool runProbeScriptVS(const std::string& scriptName,
 
     const std::string probeCmd =
         "vspipe --outputindex 0 " + process_observer::quoteShellArg(probePath)
-        + " - > /dev/null 2>&1";
+        + " - > " + platform::nullDevicePath() + " 2>&1";
     const int rc = process_observer::normalizeShellExitCode(std::system(probeCmd.c_str()));
     std::error_code ec;
     std::filesystem::remove(probePath, ec);
@@ -493,7 +514,7 @@ StageResult processVideoFileViaCustomScript(
             static_cast<int>(opts.previewDurationSec * info->effectiveFrameRate() + 0.5));
     }
 
-    const std::string tmpBase = "/tmp/ave_vs_custom_" +
+    const std::string tmpBase = tempBasePath("ave_vs_custom_") +
         std::to_string(std::hash<std::string>{}(inputVideo + userScriptPath + outputVideo));
     const std::string tmpScript = tmpBase + ".vpy";
     {
@@ -520,9 +541,7 @@ StageResult processVideoFileViaCustomScript(
               << "-f yuv4mpegpipe -i pipe:0 ";
     appendEncodeArgs(ffmpegCmd, absolutePathVS(outputVideo), absolutePathVS(inputVideo), opts);
 
-    const std::string pipeline = "{ set -o pipefail; " + vspipeCmd.str() +
-                                 " | " + ffmpegCmd.str() + "; } 2>&1";
-    const std::string shellCmd = "bash -lc " + process_observer::quoteShellArg(pipeline);
+    const std::string shellCmd = pipelineShellCommand(vspipeCmd.str(), ffmpegCmd.str());
     std::vector<std::string> diagnostics;
     std::int64_t lastFrame = -1;
     const int rc = process_observer::runObservedCommand(shellCmd, [&](const std::string& line) {
@@ -578,7 +597,7 @@ StageResult processVideoFileViaFrameSequence(
         process_observer::countVideoFrames(*info, opts.previewDurationSec);
 
     // Create temp directories for frame I/O.
-    const std::string tmpBase = "/tmp/ave_vs_" +
+    const std::string tmpBase = tempBasePath("ave_vs_") +
         std::to_string(std::hash<std::string>{}(inputVideo + toString(stage.kind) + outputVideo));
     const std::string tmpIn  = tmpBase + "_in";
     const std::string tmpOut = tmpBase + "_out";
@@ -733,7 +752,7 @@ StageResult processVideoFileViaStreaming(
             static_cast<int>(opts.previewDurationSec * info->effectiveFrameRate() + 0.5));
     }
 
-    const std::string tmpBase = "/tmp/ave_vs_stream_" +
+    const std::string tmpBase = tempBasePath("ave_vs_stream_") +
         std::to_string(std::hash<std::string>{}(inputVideo + toString(stage.kind) + outputVideo));
     const std::string tmpScript = tmpBase + ".vpy";
     {
@@ -764,9 +783,7 @@ StageResult processVideoFileViaStreaming(
               << "-f yuv4mpegpipe -i pipe:0 ";
     appendEncodeArgs(ffmpegCmd, absoluteOutputVideo, absoluteInputVideo, opts);
 
-    const std::string pipeline = "{ set -o pipefail; " + vspipeCmd.str() +
-                                 " | " + ffmpegCmd.str() + "; } 2>&1";
-    const std::string shellCmd = "bash -lc " + process_observer::quoteShellArg(pipeline);
+    const std::string shellCmd = pipelineShellCommand(vspipeCmd.str(), ffmpegCmd.str());
     std::vector<std::string> diagnostics;
     std::int64_t lastFrame = -1;
     const int rc = process_observer::runObservedCommand(shellCmd, [&](const std::string& line) {

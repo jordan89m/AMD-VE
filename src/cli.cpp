@@ -44,6 +44,9 @@ std::optional<BackendType> parseBackend(const std::string& value) {
     if (normalized == "glsl" || normalized == "glsl-shader" || normalized == "glsl_shader") {
         return BackendType::GlslShader;
     }
+    if (normalized == "directml" || normalized == "direct_ml" || normalized == "dml") {
+        return BackendType::DirectMl;
+    }
     return std::nullopt;
 }
 
@@ -65,7 +68,7 @@ void printUsage(const std::string& executableName) {
     std::cout << "Usage: " << executableName << " --input <in.mp4> --output <out.mp4> [options]\n"
               << "\n"
               << "Options:\n"
-              << "  --backend <auto|migraphx|rocm-hip|ncnn-vulkan|vulkan>\n"
+              << "  --backend <auto|migraphx|rocm-hip|directml|ncnn-vulkan|vulkan>\n"
               << "  --stage <name[:key=value,key=value]>      (repeatable, stackable)\n"
               << "  --codec <ffmpeg video codec>               default: libx264\n"
               << "  --profile <codec profile>                  default: (auto)\n"

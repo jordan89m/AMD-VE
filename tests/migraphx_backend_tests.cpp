@@ -80,9 +80,19 @@ void testOffloadCopyEnvOverride() {
 
     ave::MiGraphXBackend backend;
     const auto opts = backend.compileOptions();
+#ifdef AVE_HAVE_HIP
     check(!opts.offloadCopy, "AVE_MIGRAPHX_OFFLOAD_COPY=0 should disable implicit offload copy");
     check(opts.format().find("offload_copy=0") != std::string::npos,
           "compile option formatting should expose offload_copy=0");
+#else
+    // Without HIP the device-tensor path cannot run, so the override
+    // is rejected and offload_copy stays enabled (e.g. Windows builds,
+    // where MiGraphX/HIP are not compiled in at all).
+    check(opts.offloadCopy,
+          "AVE_MIGRAPHX_OFFLOAD_COPY=0 should fall back to offload_copy=1 without HIP");
+    check(opts.format().find("offload_copy=1") != std::string::npos,
+          "compile option formatting should expose offload_copy=1");
+#endif
 
     std::string error;
 #ifdef AVE_HAVE_HIP
@@ -90,8 +100,10 @@ void testOffloadCopyEnvOverride() {
           "offload_copy=0 should validate on HIP-enabled builds");
     check(error.empty(), "valid offload_copy=0 should not populate an error");
 #else
-    check(!opts.validate(error),
-          "offload_copy=0 should reject non-HIP builds");
+    // The env override already fell back to offload_copy=1 above, so
+    // the resulting options validate cleanly.
+    check(opts.validate(error),
+          "fallback offload_copy=1 should validate on non-HIP builds");
 #endif
 }
 

@@ -1314,6 +1314,7 @@ bool modelSupportsBackend(const ModelEntry& entry, const BackendType backend) {
             return entry.sourceFormat == ModelFormat::Onnx
                 || entry.sourceFormat == ModelFormat::Pytorch;
         case BackendType::RocmHip:
+        case BackendType::DirectMl:
             return entry.sourceFormat == ModelFormat::Onnx;
         default:
             return true;

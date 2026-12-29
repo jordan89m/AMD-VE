@@ -16,7 +16,8 @@ enum class BackendType {
     NcnnVulkan,
     VulkanCompute,
     VapourSynth,
-    GlslShader
+    GlslShader,
+    DirectMl
 };
 
 std::string toString(BackendType type);

@@ -1563,8 +1563,13 @@ bool StudioWindow::buildTask(const Clip& clip, bool preview, double start, doubl
             }
         }
         const bool fitsGpuH264 = frame.width() <= 4096 && frame.height() <= 2304;
-        if (fitsGpuH264 && encodersOk_.contains(QStringLiteral("h264_vaapi"))) {
-            job.encode.codec = "h264_vaapi";
+#if defined(_WIN32)
+        const QString gpuH264Encoder = QStringLiteral("h264_amf");
+#else
+        const QString gpuH264Encoder = QStringLiteral("h264_vaapi");
+#endif
+        if (fitsGpuH264 && encodersOk_.contains(gpuH264Encoder)) {
+            job.encode.codec = gpuH264Encoder.toStdString();
             job.encode.crf = 14;
             job.encode.preset.clear();
         } else {

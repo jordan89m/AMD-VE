@@ -17,6 +17,7 @@
 #include <QMetaObject>
 #include <QPointer>
 
+#include "ave/platform.hpp"
 #include "ave/video_processor.hpp"
 
 namespace studio {
@@ -128,7 +129,7 @@ void TaskRunner::cancel() {
     if (process_ != nullptr && process_->state() != QProcess::NotRunning) {
         const qint64 pid = process_->processId();
         if (pid > 0 && paused_) {
-            ::kill(static_cast<pid_t>(pid), SIGCONT);
+            ave::platform::resumeProcess(static_cast<long>(pid));
         }
         process_->kill();
     }
@@ -146,7 +147,11 @@ void TaskRunner::setPaused(bool paused) {
     if (process_ != nullptr && process_->state() != QProcess::NotRunning) {
         const qint64 pid = process_->processId();
         if (pid > 0) {
-            ::kill(static_cast<pid_t>(pid), paused ? SIGSTOP : SIGCONT);
+            if (paused) {
+                ave::platform::suspendProcess(static_cast<long>(pid));
+            } else {
+                ave::platform::resumeProcess(static_cast<long>(pid));
+            }
         }
     }
     emit logLine(paused ? tr("%1: paused").arg(task_.label) : tr("%1: resumed").arg(task_.label));
@@ -241,7 +246,7 @@ void TaskRunner::runFfmpeg(const std::vector<std::string>& argv, Phase phase,
     // the step before it) stays stopped until the render is resumed.
     connect(proc, &QProcess::started, this, [this, proc]() {
         if (paused_ && process_ == proc && proc->processId() > 0) {
-            ::kill(static_cast<pid_t>(proc->processId()), SIGSTOP);
+            ave::platform::suspendProcess(static_cast<long>(proc->processId()));
         }
     });
 #ifdef __linux__
@@ -372,7 +377,7 @@ bool TaskRunner::processExists(qint64 pid) {
     if (pid <= 0) {
         return false;
     }
-    return ::kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM;
+    return ave::platform::processExists(static_cast<long>(pid));
 }
 
 void TaskRunner::finish(bool ok, const QString& error) {

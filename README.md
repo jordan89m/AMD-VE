@@ -212,6 +212,19 @@ Do **not** use a bare `cmake -S . -B build` in this repository. The project is d
 
 If you need to bundle a custom MiGraphX runtime/toolchain for packaging work, pass it explicitly with `-DAVE_BUNDLED_MIGRAPHX_PREFIX=/path/to/custom/migraphx`. Release-facing packaging should not depend on a hidden maintainer-local home-directory path.
 
+### Windows
+
+A Windows build exists with Vulkan/NCNN and ONNX Runtime **DirectML**
+in place of MiGraphX/ROCm/VAAPI (which are Linux-only), and AMF for
+hardware encoding. From PowerShell in the repo root:
+
+```powershell
+.\build-windows.ps1
+```
+
+See [`docs/WINDOWS.md`](docs/WINDOWS.md) for prerequisites, the vcpkg
+manifest, and what is and is not verified on Windows hardware yet.
+
 ## How to use the app
 
 ### Check what the machine can actually run

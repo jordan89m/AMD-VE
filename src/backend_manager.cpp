@@ -4,6 +4,7 @@
 #include <memory>
 #include <sstream>
 
+#include "ave/backends/directml_backend.hpp"
 #include "ave/backends/glsl_shader_backend.hpp"
 #include "ave/backends/migraphx_backend.hpp"
 #include "ave/backends/ncnn_vulkan_backend.hpp"
@@ -30,6 +31,13 @@ std::vector<BackendInfo> BackendManager::probeBackends() const {
         std::string detail;
         const bool ok = backend.isAvailable(detail);
         infos.push_back(BackendInfo{BackendType::RocmHip, backend.name(), ok, detail});
+    }
+
+    {
+        DirectMlBackend backend;
+        std::string detail;
+        const bool ok = backend.isAvailable(detail);
+        infos.push_back(BackendInfo{BackendType::DirectMl, backend.name(), ok, detail});
     }
 
     {
@@ -86,6 +94,11 @@ std::unique_ptr<IAcceleratorBackend> BackendManager::createBackend(BackendType r
         return std::make_unique<RocmHipBackend>();
     };
 
+    auto selectDirectMl = [&selectionSummary]() -> std::unique_ptr<IAcceleratorBackend> {
+        selectionSummary = "Selected DirectML (ONNX Runtime).";
+        return std::make_unique<DirectMlBackend>();
+    };
+
     if (requested == BackendType::MiGraphX) {
         MiGraphXBackend migraphx;
         std::string reason;
@@ -114,6 +127,16 @@ std::unique_ptr<IAcceleratorBackend> BackendManager::createBackend(BackendType r
             return selectRocmHip();
         }
         selectionSummary = "ROCm/HIP explicitly requested but unavailable: " + reason;
+        return nullptr;
+    }
+
+    if (requested == BackendType::DirectMl) {
+        DirectMlBackend directMl;
+        std::string reason;
+        if (directMl.isAvailable(reason)) {
+            return selectDirectMl();
+        }
+        selectionSummary = "DirectML explicitly requested but unavailable: " + reason;
         return nullptr;
     }
 
@@ -151,62 +174,90 @@ std::unique_ptr<IAcceleratorBackend> BackendManager::createBackend(BackendType r
     }
 
     if (requested == BackendType::Auto) {
-        MiGraphXBackend migraphx;
-        std::string migraphxReason;
-        if (migraphx.isAvailable(migraphxReason)) {
-            return selectMigraphx();
-        }
-
-        RocmHipBackend rocmHip;
-        std::string rocmHipReason;
-        if (rocmHip.isAvailable(rocmHipReason)) {
-            std::ostringstream os;
-            os << "MiGraphX unavailable: " << migraphxReason
-               << " Falling back to ROCm/HIP (ONNX Runtime).";
-            if (!diagnostics.migraphxReady) {
-                os << " Runtime diagnostics: " << diagnostics.summary();
+        // Auto order follows the platform's inference stack. Windows has
+        // no MiGraphX/ROCm, so it never probes them: DirectML first,
+        // then the Vulkan paths. Linux keeps MiGraphX first.
+        struct Candidate {
+            BackendType type;
+            const char* label;
+        };
+#if defined(_WIN32)
+        const Candidate candidates[] = {
+            {BackendType::DirectMl, "DirectML"},
+            {BackendType::VulkanCompute, "Vulkan Compute"},
+            {BackendType::NcnnVulkan, "NCNN Vulkan"},
+        };
+#else
+        const Candidate candidates[] = {
+            {BackendType::MiGraphX, "MiGraphX"},
+            {BackendType::RocmHip, "ROCm/HIP"},
+            {BackendType::VulkanCompute, "Vulkan Compute"},
+            {BackendType::NcnnVulkan, "NCNN Vulkan"},
+        };
+#endif
+        std::ostringstream unavailable;
+        for (const Candidate& candidate : candidates) {
+            std::unique_ptr<IAcceleratorBackend> backend;
+            switch (candidate.type) {
+                case BackendType::MiGraphX:
+                    backend = std::make_unique<MiGraphXBackend>();
+                    break;
+                case BackendType::RocmHip:
+                    backend = std::make_unique<RocmHipBackend>();
+                    break;
+                case BackendType::DirectMl:
+                    backend = std::make_unique<DirectMlBackend>();
+                    break;
+                case BackendType::VulkanCompute:
+                    backend = std::make_unique<VulkanComputeBackend>();
+                    break;
+                case BackendType::NcnnVulkan:
+                    backend = std::make_unique<NcnnVulkanBackend>();
+                    break;
+                default:
+                    break;
             }
-            selectionSummary = os.str();
-            return std::make_unique<RocmHipBackend>();
-        }
-
-        VulkanComputeBackend vkCompute;
-        std::string vkReason;
-        if (vkCompute.isAvailable(vkReason)) {
-            std::ostringstream os;
-            os << "MiGraphX unavailable: " << migraphxReason
-               << " ROCm/HIP unavailable: " << rocmHipReason
-               << " Falling back to Vulkan Compute.";
-            if (!diagnostics.migraphxReady) {
-                os << " Runtime diagnostics: " << diagnostics.summary();
+            if (backend == nullptr) {
+                continue;
             }
-            selectionSummary = os.str();
-            return std::make_unique<VulkanComputeBackend>();
-        }
-
-        NcnnVulkanBackend ncnn;
-        std::string ncnnReason;
-        if (ncnn.isAvailable(ncnnReason)) {
-            std::ostringstream os;
-            os << "MiGraphX unavailable: " << migraphxReason
-               << " ROCm/HIP unavailable: " << rocmHipReason
-               << " Vulkan Compute unavailable: " << vkReason
-               << " Falling back to NCNN Vulkan.";
-            if (!diagnostics.migraphxReady) {
-                os << " Runtime diagnostics: " << diagnostics.summary();
+            std::string reason;
+            if (backend->isAvailable(reason)) {
+                if (candidate.type == BackendType::MiGraphX) {
+                    return selectMigraphx();
+                }
+                if (candidate.type == BackendType::RocmHip) {
+                    if (!unavailable.str().empty()) {
+                        selectionSummary = unavailable.str()
+                            + "Falling back to ROCm/HIP (ONNX Runtime).";
+                        if (!diagnostics.migraphxReady) {
+                            selectionSummary += " Runtime diagnostics: "
+                                + diagnostics.summary();
+                        }
+                        return backend;
+                    }
+                    return selectRocmHip();
+                }
+                if (candidate.type == BackendType::DirectMl
+                    && unavailable.str().empty()) {
+                    return selectDirectMl();
+                }
+                selectionSummary = unavailable.str() + "Falling back to "
+                    + candidate.label + ".";
+#if !defined(_WIN32)
+                if (!diagnostics.migraphxReady) {
+                    selectionSummary += " Runtime diagnostics: "
+                        + diagnostics.summary();
+                }
+#endif
+                return backend;
             }
-            selectionSummary = os.str();
-            return std::make_unique<NcnnVulkanBackend>();
+            unavailable << candidate.label << " unavailable: " << reason << ' ';
         }
 
         std::ostringstream os;
-        os << "No supported AMD backend is available. "
-           << "MiGraphX: " << migraphxReason << " | "
-              << "ROCm/HIP: " << rocmHipReason << " | "
-           << "Vulkan Compute: " << vkReason << " | "
-           << "NCNN Vulkan: " << ncnnReason;
+        os << "No supported AMD backend is available. " << unavailable.str();
         if (!diagnostics.checks.empty()) {
-            os << " | Runtime diagnostics: " << diagnostics.summary();
+            os << "| Runtime diagnostics: " << diagnostics.summary();
         }
         selectionSummary = os.str();
         return nullptr;

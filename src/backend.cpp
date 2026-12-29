@@ -18,6 +18,8 @@ std::string toString(BackendType type) {
             return "vapoursynth";
         case BackendType::GlslShader:
             return "glsl";
+        case BackendType::DirectMl:
+            return "directml";
     }
     return "unknown";
 }

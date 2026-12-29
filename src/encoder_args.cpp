@@ -1,5 +1,7 @@
 #include "ave/encoder_args.hpp"
 
+#include "ave/platform.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -44,6 +46,12 @@ std::optional<std::string> vaapiRenderNode() {
     if (const char* env = std::getenv("AVE_VAAPI_DEVICE"); env != nullptr && *env != '\0') {
         return std::string(env);
     }
+#if defined(_WIN32)
+    // VAAPI does not exist on Windows; AMF is the AMD hardware encoder
+    // path there. An explicit AVE_VAAPI_DEVICE above is still honoured
+    // so a hand-written command behaves the same everywhere.
+    return std::nullopt;
+#else
     static std::once_flag once;
     static std::optional<std::string> cached;
     std::call_once(once, [] {
@@ -69,6 +77,7 @@ std::optional<std::string> vaapiRenderNode() {
         }
     });
     return cached;
+#endif
 }
 
 EncoderArgs buildEncoderArgs(const EncoderRequest& request) {
@@ -129,16 +138,7 @@ EncoderArgs buildEncoderArgs(const EncoderRequest& request) {
 std::string joinShellArgs(const std::vector<std::string>& args) {
     std::string out;
     for (const auto& a : args) {
-        // POSIX single quotes; an embedded ' becomes '\''.
-        out += '\'';
-        for (const char c : a) {
-            if (c == '\'') {
-                out += "'\\''";
-            } else {
-                out += c;
-            }
-        }
-        out += '\'';
+        out += platform::quoteShellArg(a);
         out += ' ';
     }
     return out;

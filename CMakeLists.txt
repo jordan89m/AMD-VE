@@ -3,13 +3,27 @@ cmake_minimum_required(VERSION 3.21)
 project(amd_video_enhancer_cpp LANGUAGES CXX)
 
 include(GNUInstallDirs)
-include(cmake/ave_rocm_discovery.cmake)
 
-set(AVE_ROCM_ROOT_HINTS "" CACHE STRING
-    "Additional ROCm installation prefixes to search (semicolon-separated)")
-ave_discover_rocm_prefixes()
-if(AVE_ROCM_DISCOVERED_PREFIXES)
-    message(STATUS "ROCm prefixes available to CMake: ${AVE_ROCM_DISCOVERED_PREFIXES}")
+if(WIN32)
+    # Windows build: Vulkan/NCNN + ONNX Runtime DirectML. MiGraphX,
+    # HIP/ROCm and VAAPI are Linux-only and stay off (see
+    # docs/WINDOWS.md). Dependencies come from vcpkg (vcpkg.json)
+    # plus the ONNX Runtime DirectML NuGet package.
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+    if(MSVC)
+        # Sources contain UTF-8 box-drawing/arrow characters; /bigobj
+        # for the large backend/model-catalog translation units.
+        add_compile_options(/utf-8 /bigobj)
+    endif()
+else()
+    include(cmake/ave_rocm_discovery.cmake)
+
+    set(AVE_ROCM_ROOT_HINTS "" CACHE STRING
+        "Additional ROCm installation prefixes to search (semicolon-separated)")
+    ave_discover_rocm_prefixes()
+    if(AVE_ROCM_DISCOVERED_PREFIXES)
+        message(STATUS "ROCm prefixes available to CMake: ${AVE_ROCM_DISCOVERED_PREFIXES}")
+    endif()
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -24,10 +38,25 @@ option(AVE_BUILD_GUI         "Build Qt desktop GUI"                  ON)
 option(AVE_HAVE_CURL         "Enable libcurl for model downloads"    ON)
 option(AVE_HAVE_MIGRAPHX     "Enable MiGraphX ROCm runtime"          OFF)
 option(AVE_HAVE_HIP          "Enable HIP GPU headers (ROCm)"         OFF)
+if(WIN32)
+    set(_AVE_DEFAULT_ONNXRUNTIME_ROCM OFF)
+    set(_AVE_DEFAULT_ONNXRUNTIME_DIRECTML ON)
+    set(_AVE_DEFAULT_NCNN ON)
+else()
+    set(_AVE_DEFAULT_ONNXRUNTIME_ROCM ON)
+    set(_AVE_DEFAULT_ONNXRUNTIME_DIRECTML OFF)
+    set(_AVE_DEFAULT_NCNN OFF)
+endif()
 option(AVE_HAVE_ONNXRUNTIME_ROCM
-    "Enable ONNX Runtime ROCm/HIP fallback runtime"               ON)
-option(AVE_HAVE_NCNN         "Enable NCNN Vulkan runtime"            OFF)
+    "Enable ONNX Runtime ROCm/HIP fallback runtime"
+    ${_AVE_DEFAULT_ONNXRUNTIME_ROCM})
+option(AVE_HAVE_ONNXRUNTIME_DIRECTML
+    "Enable ONNX Runtime DirectML runtime (Windows)"
+    ${_AVE_DEFAULT_ONNXRUNTIME_DIRECTML})
+option(AVE_HAVE_NCNN         "Enable NCNN Vulkan runtime"
+    ${_AVE_DEFAULT_NCNN})
 option(AVE_HAVE_VULKAN       "Enable Vulkan runtime for interop"     ON)
+option(BUILD_TESTING         "Build the test executables"            ON)
 # ROCTx: zero-overhead stage markers for rocprof --roctx-trace integration.
 # Requires roctracer-dev package: sudo apt install roctracer-dev
 option(AVE_HAVE_ROCTX        "Enable ROCTx markers for rocprof"      OFF)
@@ -39,10 +68,39 @@ option(AVE_PREFER_BUNDLED_MIGRAPHX_FOR_BUILD
        "Prefer AVE_BUNDLED_MIGRAPHX_PREFIX for build-time MiGraphX discovery" OFF)
 option(AVE_STRICT_BUNDLED_MIGRAPHX
        "Fail packaging when the bundled MiGraphX runtime is missing transitive shared libraries" ON)
+if(WIN32)
+    set(_AVE_DEFAULT_INSTALL_BUNDLED_MODELS OFF)
+    set(_AVE_DEFAULT_INSTALL_RUNTIME_DEPS OFF)
+else()
+    set(_AVE_DEFAULT_INSTALL_BUNDLED_MODELS ON)
+    set(_AVE_DEFAULT_INSTALL_RUNTIME_DEPS ON)
+endif()
 option(AVE_INSTALL_BUNDLED_MODELS
-       "Install the full model catalog with the app"                 ON)
+       "Install the full model catalog with the app"
+       ${_AVE_DEFAULT_INSTALL_BUNDLED_MODELS})
 option(AVE_INSTALL_RUNTIME_DEPS
-       "Install non-system runtime shared libraries with the app"    ON)
+       "Install non-system runtime shared libraries with the app"
+       ${_AVE_DEFAULT_INSTALL_RUNTIME_DEPS})
+
+# Platform guards: these stacks do not exist on the other OS. Warn and
+# force off rather than failing deep inside a find_package call.
+if(WIN32)
+    foreach(_ave_linux_only IN ITEMS
+            AVE_HAVE_MIGRAPHX AVE_HAVE_HIP AVE_HAVE_ONNXRUNTIME_ROCM
+            AVE_HAVE_ROCTX AVE_INSTALL_BUNDLED_MIGRAPHX
+            AVE_INSTALL_BUNDLED_MIGRAPHX_COMPILER)
+        if(${_ave_linux_only})
+            message(WARNING
+                "${_ave_linux_only}=ON is not supported on Windows "
+                "(MiGraphX/ROCm are Linux-only); disabling.")
+            set(${_ave_linux_only} OFF)
+        endif()
+    endforeach()
+elseif(AVE_HAVE_ONNXRUNTIME_DIRECTML)
+    message(WARNING
+        "AVE_HAVE_ONNXRUNTIME_DIRECTML=ON is only supported on Windows; disabling.")
+    set(AVE_HAVE_ONNXRUNTIME_DIRECTML OFF)
+endif()
 
 set(_AVE_DEFAULT_BUNDLED_MIGRAPHX_PREFIX "$ENV{AVE_BUNDLED_MIGRAPHX_PREFIX}")
 set(AVE_BUNDLED_MIGRAPHX_PREFIX "${_AVE_DEFAULT_BUNDLED_MIGRAPHX_PREFIX}" CACHE PATH
@@ -97,9 +155,43 @@ endif()
 
 # ─────────────────────────────────────────────────────────────────
 # FFmpeg (Required for Vulkan hardware frame extraction)
+# Linux: pkg-config. Windows: vcpkg's FFMPEG package, or a manual
+# FFMPEG_ROOT prefix with include/ and lib/ (see docs/WINDOWS.md).
 # ─────────────────────────────────────────────────────────────────
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(FFMPEG REQUIRED libavcodec libavformat libavutil libavfilter libswscale)
+set(FFMPEG_ROOT "" CACHE PATH
+    "FFmpeg install prefix (include/ + lib/); overrides pkg-config discovery")
+set(FFMPEG_LIBRARY_DIRS "")
+if(WIN32 OR FFMPEG_ROOT)
+    find_package(FFMPEG QUIET)
+    if(NOT FFMPEG_FOUND AND FFMPEG_ROOT)
+        set(FFMPEG_INCLUDE_DIRS "${FFMPEG_ROOT}/include")
+        set(FFMPEG_LIBRARIES "")
+        foreach(_ave_ff_lib IN ITEMS avcodec avformat avutil avfilter swscale)
+            find_library(_AVE_FF_${_ave_ff_lib}_LIBRARY
+                NAMES ${_ave_ff_lib}
+                HINTS "${FFMPEG_ROOT}/lib")
+            if(_AVE_FF_${_ave_ff_lib}_LIBRARY)
+                list(APPEND FFMPEG_LIBRARIES ${_AVE_FF_${_ave_ff_lib}_LIBRARY})
+            endif()
+        endforeach()
+        if(EXISTS "${FFMPEG_INCLUDE_DIRS}/libavcodec/avcodec.h"
+           AND FFMPEG_LIBRARIES)
+            set(FFMPEG_FOUND TRUE)
+        endif()
+    endif()
+    if(NOT FFMPEG_FOUND)
+        message(FATAL_ERROR
+            "FFmpeg development libraries not found. On Windows, build "
+            "with the vcpkg toolchain (see docs/WINDOWS.md / "
+            "build-windows.ps1) or pass -DFFMPEG_ROOT=<prefix> with "
+            "include/ and lib/ containing avcodec/avformat/avutil/"
+            "avfilter/swscale.")
+    endif()
+    message(STATUS "FFmpeg found: ${FFMPEG_LIBRARIES}")
+else()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(FFMPEG REQUIRED libavcodec libavformat libavutil libavfilter libswscale)
+endif()
 
 # ─────────────────────────────────────────────────────────────────
 # Optional: libcurl
@@ -146,20 +238,96 @@ if(AVE_HAVE_HIP)
 endif()
 
 # ─────────────────────────────────────────────────────────────────
-# Optional: ONNX Runtime ROCm/HIP fallback
+# Optional: ONNX Runtime (ROCm EP on Linux, DirectML EP on Windows)
+# ONNXRUNTIME_ROOT may point at a plain prefix (include/ + lib/) or at
+# an extracted Microsoft.ML.OnnxRuntime.DirectML NuGet package
+# (build/native/include + runtimes/win-x64/native).
 # ─────────────────────────────────────────────────────────────────
-if(AVE_HAVE_ONNXRUNTIME_ROCM)
+set(ONNXRUNTIME_ROOT "" CACHE PATH
+    "ONNX Runtime prefix or extracted DirectML NuGet package root")
+set(DIRECTML_ROOT "" CACHE PATH
+    "Extracted Microsoft.AI.DirectML NuGet package root (DirectML.h + DirectML.dll)")
+set(ONNXRUNTIME_RUNTIME_DLLS "")
+set(ONNXRUNTIME_INCLUDE_DIRS "")
+if(AVE_HAVE_ONNXRUNTIME_ROCM OR AVE_HAVE_ONNXRUNTIME_DIRECTML)
     find_path(ONNXRUNTIME_INCLUDE_DIR
         NAMES onnxruntime/onnxruntime_cxx_api.h
-        HINTS /usr/include /usr/local/include /opt/rocm/include)
+        HINTS
+            "${ONNXRUNTIME_ROOT}/build/native/include"
+            "${ONNXRUNTIME_ROOT}/include"
+            /usr/include /usr/local/include /opt/rocm/include)
+    if(NOT ONNXRUNTIME_INCLUDE_DIR)
+        # The DirectML NuGet package ships flat headers
+        # (build/native/include/onnxruntime_cxx_api.h) while the code
+        # includes <onnxruntime/...>. Generate forwarding headers.
+        find_path(ONNXRUNTIME_FLAT_INCLUDE_DIR
+            NAMES onnxruntime_cxx_api.h
+            HINTS
+                "${ONNXRUNTIME_ROOT}/build/native/include"
+                "${ONNXRUNTIME_ROOT}/include")
+        if(ONNXRUNTIME_FLAT_INCLUDE_DIR)
+            set(_ave_ort_shim_dir
+                "${CMAKE_CURRENT_BINARY_DIR}/ave-onnxruntime-include")
+            file(GLOB _ave_ort_headers
+                "${ONNXRUNTIME_FLAT_INCLUDE_DIR}/*.h")
+            foreach(_ave_ort_header IN LISTS _ave_ort_headers)
+                get_filename_component(_ave_ort_header_name
+                    "${_ave_ort_header}" NAME)
+                file(WRITE
+                    "${_ave_ort_shim_dir}/onnxruntime/${_ave_ort_header_name}"
+                    "#pragma once\n#include <${_ave_ort_header_name}>\n")
+            endforeach()
+            set(ONNXRUNTIME_INCLUDE_DIR "${_ave_ort_shim_dir}")
+            set(ONNXRUNTIME_INCLUDE_DIRS
+                "${_ave_ort_shim_dir}" "${ONNXRUNTIME_FLAT_INCLUDE_DIR}")
+            message(STATUS
+                "ONNX Runtime flat headers: ${ONNXRUNTIME_FLAT_INCLUDE_DIR}")
+        endif()
+    endif()
+    if(ONNXRUNTIME_INCLUDE_DIR AND NOT ONNXRUNTIME_INCLUDE_DIRS)
+        set(ONNXRUNTIME_INCLUDE_DIRS "${ONNXRUNTIME_INCLUDE_DIR}")
+    endif()
+    if(AVE_HAVE_ONNXRUNTIME_DIRECTML)
+        # dml_provider_factory.h includes <DirectML.h>, which ships in
+        # the Microsoft.AI.DirectML package (or the Windows SDK).
+        find_path(DIRECTML_INCLUDE_DIR
+            NAMES DirectML.h
+            HINTS "${DIRECTML_ROOT}/include" "${DIRECTML_ROOT}")
+        if(DIRECTML_INCLUDE_DIR)
+            list(APPEND ONNXRUNTIME_INCLUDE_DIRS "${DIRECTML_INCLUDE_DIR}")
+        else()
+            message(WARNING
+                "DirectML.h not found; set DIRECTML_ROOT to an extracted "
+                "Microsoft.AI.DirectML NuGet package (build-windows.ps1 "
+                "does this). The build will fail without it unless the "
+                "Windows SDK provides it.")
+        endif()
+    endif()
     find_library(ONNXRUNTIME_LIBRARY
         NAMES onnxruntime
-        HINTS /usr/lib /usr/lib64 /usr/local/lib /usr/local/lib64 /opt/rocm/lib /opt/rocm/lib64)
+        HINTS
+            "${ONNXRUNTIME_ROOT}/runtimes/win-x64/native"
+            "${ONNXRUNTIME_ROOT}/lib"
+            /usr/lib /usr/lib64 /usr/local/lib /usr/local/lib64
+            /opt/rocm/lib /opt/rocm/lib64)
     if(NOT ONNXRUNTIME_INCLUDE_DIR OR NOT ONNXRUNTIME_LIBRARY)
-        message(WARNING "AVE_HAVE_ONNXRUNTIME_ROCM=ON but ONNX Runtime was not found; disabling.")
+        message(WARNING
+            "ONNX Runtime was requested but not found; disabling the "
+            "ROCm/DirectML ONNX Runtime backends. On Windows pass "
+            "-DONNXRUNTIME_ROOT=<extracted Microsoft.ML.OnnxRuntime."
+            "DirectML NuGet package> (build-windows.ps1 does this).")
         set(AVE_HAVE_ONNXRUNTIME_ROCM OFF)
+        set(AVE_HAVE_ONNXRUNTIME_DIRECTML OFF)
     else()
         message(STATUS "ONNX Runtime found: ${ONNXRUNTIME_LIBRARY}")
+        if(WIN32)
+            get_filename_component(_ave_ort_lib_dir
+                "${ONNXRUNTIME_LIBRARY}" DIRECTORY)
+            file(GLOB ONNXRUNTIME_RUNTIME_DLLS
+                "${_ave_ort_lib_dir}/*.dll"
+                "${ONNXRUNTIME_ROOT}/runtimes/win-x64/native/*.dll")
+            list(REMOVE_DUPLICATES ONNXRUNTIME_RUNTIME_DLLS)
+        endif()
     endif()
 endif()
 
@@ -216,6 +384,12 @@ if(AVE_HAVE_HIP)
 endif()
 if(AVE_HAVE_ONNXRUNTIME_ROCM)
     list(APPEND AVE_COMPILE_DEFS AVE_HAVE_ONNXRUNTIME_ROCM)
+endif()
+if(AVE_HAVE_ONNXRUNTIME_DIRECTML)
+    list(APPEND AVE_COMPILE_DEFS AVE_HAVE_ONNXRUNTIME_DIRECTML)
+endif()
+if(AVE_HAVE_ONNXRUNTIME_ROCM OR AVE_HAVE_ONNXRUNTIME_DIRECTML)
+    list(APPEND AVE_COMPILE_DEFS AVE_HAVE_ONNXRUNTIME)
 endif()
 if(AVE_HAVE_NCNN)
     list(APPEND AVE_COMPILE_DEFS AVE_HAVE_NCNN)
@@ -315,16 +489,21 @@ add_library(ave_core
     src/frame_io_vulkan.cpp
     src/interop_bridge.cpp
     src/job_recovery.cpp
+    src/platform.cpp
     src/job_queue.cpp
+    src/platform.cpp
     src/model_catalog.cpp
     src/model_manager.cpp
     src/observability.cpp
     src/planner.cpp
+    src/platform.cpp
     src/process_observer.cpp
+    src/platform.cpp
     src/process_progress.cpp
     src/process_loop.cpp
     src/rgb_video_loop.cpp
     src/runtime_paths.cpp
+    src/platform.cpp
     src/runtime_diagnostics.cpp
     src/scene_detector.cpp
     src/source_prep.cpp
@@ -332,8 +511,10 @@ add_library(ave_core
     src/onnx_input_probe.cpp
     src/onnx_rgb8_tail.cpp
     src/encoder_args.cpp
+    src/platform.cpp
     src/stage.cpp
     src/telemetry.cpp
+    src/platform.cpp
     src/tensor_contract.cpp
     src/types.cpp
     src/video_probe.cpp
@@ -354,6 +535,14 @@ ave_add_native_optimizations(ave_core)
 
 # Link optional libraries to ave_core
 target_link_libraries(ave_core PUBLIC ${FFMPEG_LIBRARIES})
+if(FFMPEG_LIBRARY_DIRS)
+    target_link_directories(ave_core PUBLIC ${FFMPEG_LIBRARY_DIRS})
+endif()
+if(WIN32)
+    # Sockets/crypto helpers for static curl/FFmpeg from vcpkg.
+    target_link_libraries(ave_core PUBLIC
+        ws2_32 crypt32 bcrypt secur32 iphlpapi)
+endif()
 if(AVE_HAVE_CURL AND CURL_FOUND)
     target_link_libraries(ave_core PUBLIC CURL::libcurl)
 endif()
@@ -368,8 +557,8 @@ endif()
 if(AVE_HAVE_HIP AND hip_FOUND)
     target_link_libraries(ave_core PUBLIC hip::host)
 endif()
-if(AVE_HAVE_ONNXRUNTIME_ROCM)
-    target_include_directories(ave_core PUBLIC ${ONNXRUNTIME_INCLUDE_DIR})
+if(AVE_HAVE_ONNXRUNTIME_ROCM OR AVE_HAVE_ONNXRUNTIME_DIRECTML)
+    target_include_directories(ave_core PUBLIC ${ONNXRUNTIME_INCLUDE_DIRS})
     target_link_libraries(ave_core PUBLIC ${ONNXRUNTIME_LIBRARY})
 endif()
 if(AVE_HAVE_NCNN AND ncnn_FOUND)
@@ -419,7 +608,8 @@ if(AVE_HAVE_MIGRAPHX)
 endif()
 
 find_program(AVE_GLSL_COMPILER_EXECUTABLE
-    NAMES glslc glslangValidator)
+    NAMES glslc glslangValidator
+    HINTS "$ENV{VULKAN_SDK}/Bin" "$ENV{VULKAN_SDK}/bin")
 if(AVE_GLSL_COMPILER_EXECUTABLE)
     list(APPEND AVE_RUNTIME_BUNDLE_SEED_EXECUTABLES
         "${AVE_GLSL_COMPILER_EXECUTABLE}")
@@ -444,9 +634,11 @@ ave_add_warnings(ave)
 
 set(_AVE_INSTALL_RPATH
     "$ORIGIN/../../${CMAKE_INSTALL_LIBDIR}/ave/runtime;$ORIGIN/../../${CMAKE_INSTALL_LIBDIR}/ave/migraphx/lib;$ORIGIN/../../${CMAKE_INSTALL_LIBDIR}/ave/migraphx/lib/migraphx/lib")
-set_target_properties(ave PROPERTIES
-    BUILD_RPATH_USE_ORIGIN ON
-    INSTALL_RPATH "${_AVE_INSTALL_RPATH}")
+if(NOT WIN32)
+    set_target_properties(ave PROPERTIES
+        BUILD_RPATH_USE_ORIGIN ON
+        INSTALL_RPATH "${_AVE_INSTALL_RPATH}")
+endif()
 
 add_executable(ave_model_compile_sweep
     tools/compile_onnx_to_mxr.cpp
@@ -454,9 +646,11 @@ add_executable(ave_model_compile_sweep
 target_link_libraries(ave_model_compile_sweep PRIVATE ave_core)
 ave_add_warnings(ave_model_compile_sweep)
 ave_add_native_optimizations(ave_model_compile_sweep)
-set_target_properties(ave_model_compile_sweep PROPERTIES
-    BUILD_RPATH_USE_ORIGIN ON
-    INSTALL_RPATH "${_AVE_INSTALL_RPATH}")
+if(NOT WIN32)
+    set_target_properties(ave_model_compile_sweep PROPERTIES
+        BUILD_RPATH_USE_ORIGIN ON
+        INSTALL_RPATH "${_AVE_INSTALL_RPATH}")
+endif()
 
 # ─────────────────────────────────────────────────────────────────
 # ave_gui — Qt desktop GUI
@@ -506,9 +700,11 @@ if(AVE_BUILD_GUI)
         target_link_libraries(ave_gui PRIVATE ave_core Qt6::Widgets)
         target_compile_definitions(ave_gui PRIVATE ${AVE_COMPILE_DEFS})
         ave_add_warnings(ave_gui)
-        set_target_properties(ave_gui PROPERTIES
-            BUILD_RPATH_USE_ORIGIN ON
-            INSTALL_RPATH "${_AVE_INSTALL_RPATH}")
+        if(NOT WIN32)
+            set_target_properties(ave_gui PROPERTIES
+                BUILD_RPATH_USE_ORIGIN ON
+                INSTALL_RPATH "${_AVE_INSTALL_RPATH}")
+        endif()
         message(STATUS "Qt6 Widgets found — building ave_gui")
     else()
         message(STATUS "Qt6 Widgets not found — skipping ave_gui target")
@@ -518,6 +714,7 @@ endif()
 # ─────────────────────────────────────────────────────────────────
 # Tests
 # ─────────────────────────────────────────────────────────────────
+if(BUILD_TESTING)
 enable_testing()
 
 add_executable(planner_tests
@@ -544,8 +741,10 @@ add_test(NAME tensor_contract_tests COMMAND tensor_contract_tests)
 add_executable(runtime_diagnostics_tests
     tests/runtime_diagnostics_tests.cpp
     src/process_observer.cpp
+    src/platform.cpp
     src/runtime_diagnostics.cpp
     src/runtime_paths.cpp
+    src/platform.cpp
     src/video_probe.cpp
 )
 target_include_directories(runtime_diagnostics_tests PRIVATE include)
@@ -553,8 +752,8 @@ target_compile_definitions(runtime_diagnostics_tests PRIVATE ${AVE_COMPILE_DEFS}
 if(AVE_HAVE_HIP AND hip_FOUND)
     target_link_libraries(runtime_diagnostics_tests PRIVATE hip::host)
 endif()
-if(AVE_HAVE_ONNXRUNTIME_ROCM)
-    target_include_directories(runtime_diagnostics_tests PRIVATE ${ONNXRUNTIME_INCLUDE_DIR})
+if(AVE_HAVE_ONNXRUNTIME_ROCM OR AVE_HAVE_ONNXRUNTIME_DIRECTML)
+    target_include_directories(runtime_diagnostics_tests PRIVATE ${ONNXRUNTIME_INCLUDE_DIRS})
     target_link_libraries(runtime_diagnostics_tests PRIVATE ${ONNXRUNTIME_LIBRARY})
 endif()
 ave_add_warnings(runtime_diagnostics_tests)
@@ -563,6 +762,7 @@ add_test(NAME runtime_diagnostics_tests COMMAND runtime_diagnostics_tests)
 add_executable(runtime_paths_tests
     tests/runtime_paths_tests.cpp
     src/runtime_paths.cpp
+    src/platform.cpp
 )
 target_include_directories(runtime_paths_tests PRIVATE include)
 target_compile_definitions(runtime_paths_tests PRIVATE ${AVE_COMPILE_DEFS})
@@ -581,6 +781,7 @@ add_test(NAME model_manager_profile_tests COMMAND model_manager_profile_tests)
 add_executable(video_probe_tests
     tests/video_probe_tests.cpp
     src/process_observer.cpp
+    src/platform.cpp
     src/video_probe.cpp
 )
 target_include_directories(video_probe_tests PRIVATE include)
@@ -601,6 +802,7 @@ add_executable(source_prep_tests
     tests/source_prep_tests.cpp
     src/source_prep.cpp
     src/encoder_args.cpp
+    src/platform.cpp
 )
 target_include_directories(source_prep_tests PRIVATE include)
 target_compile_definitions(source_prep_tests PRIVATE ${AVE_COMPILE_DEFS})
@@ -637,6 +839,7 @@ add_test(NAME onnx_fusable_activations_tests COMMAND onnx_fusable_activations_te
 add_executable(encoder_args_tests
     tests/encoder_args_tests.cpp
     src/encoder_args.cpp
+    src/platform.cpp
 )
 target_include_directories(encoder_args_tests PRIVATE include)
 target_compile_definitions(encoder_args_tests PRIVATE ${AVE_COMPILE_DEFS})
@@ -646,6 +849,7 @@ add_test(NAME encoder_args_tests COMMAND encoder_args_tests)
 add_executable(process_observer_tests
     tests/process_observer_tests.cpp
     src/process_observer.cpp
+    src/platform.cpp
     src/video_probe.cpp
 )
 target_include_directories(process_observer_tests PRIVATE include)
@@ -653,9 +857,20 @@ target_compile_definitions(process_observer_tests PRIVATE ${AVE_COMPILE_DEFS})
 ave_add_warnings(process_observer_tests)
 add_test(NAME process_observer_tests COMMAND process_observer_tests)
 
+add_executable(platform_tests
+    tests/platform_tests.cpp
+    src/platform.cpp
+    src/backend.cpp
+)
+target_include_directories(platform_tests PRIVATE include)
+target_compile_definitions(platform_tests PRIVATE ${AVE_COMPILE_DEFS})
+ave_add_warnings(platform_tests)
+add_test(NAME platform_tests COMMAND platform_tests)
+
 add_executable(process_progress_tests
     tests/process_progress_tests.cpp
     src/process_observer.cpp
+    src/platform.cpp
     src/process_progress.cpp
     src/video_probe.cpp
 )
@@ -712,6 +927,7 @@ add_test(NAME ffmpeg_runner_tests COMMAND ffmpeg_runner_tests)
 add_executable(job_recovery_tests
     tests/job_recovery_tests.cpp
     src/job_recovery.cpp
+    src/platform.cpp
     src/stage.cpp
     src/types.cpp
     src/filter_catalog.cpp
@@ -725,6 +941,7 @@ add_test(NAME job_recovery_tests COMMAND job_recovery_tests)
 add_executable(job_queue_tests
     tests/job_queue_tests.cpp
     src/job_queue.cpp
+    src/platform.cpp
     src/app_settings.cpp
     src/backend.cpp
     src/filter_catalog.cpp
@@ -739,7 +956,9 @@ add_test(NAME job_queue_tests COMMAND job_queue_tests)
 add_executable(telemetry_tests
     tests/telemetry_tests.cpp
     src/process_observer.cpp
+    src/platform.cpp
     src/telemetry.cpp
+    src/platform.cpp
     src/video_probe.cpp
 )
 target_include_directories(telemetry_tests PRIVATE include)
@@ -764,6 +983,65 @@ target_include_directories(interop_bridge_tests PRIVATE include)
 target_compile_definitions(interop_bridge_tests PRIVATE ${AVE_COMPILE_DEFS})
 ave_add_warnings(interop_bridge_tests)
 add_test(NAME interop_bridge_tests COMMAND interop_bridge_tests)
+
+endif()  # BUILD_TESTING
+
+# ─────────────────────────────────────────────────────────────────
+# Install
+# Windows: executables + runtime DLLs side by side in bin/ (the
+# loader finds them next to the .exe; build-windows.ps1 also runs
+# windeployqt for the GUI). Linux keeps the libexec + launch-wrapper
+# layout below.
+# ─────────────────────────────────────────────────────────────────
+if(WIN32)
+    install(FILES
+        README.md
+        CHANGELOG.md
+        SECURITY.md
+        docs/WINDOWS.md
+        docs/BENCHMARKS.md
+        docs/BETA_TESTING_PROGRAM.md
+        docs/LIMITATIONS.md
+        docs/PACKAGING.md
+        docs/RELEASE_STATUS.md
+        docs/RELEASING.md
+        docs/SUPPORT_TIERS.md
+        docs/VALIDATION_AND_EVIDENCE.md
+        DESTINATION share/doc/amd-video-enhancer
+    )
+    install(FILES LICENSE
+        DESTINATION share/licenses/amd-video-enhancer)
+
+    set(_AVE_WINDOWS_INSTALL_TARGETS ave ave_model_compile_sweep)
+    if(TARGET ave_gui)
+        list(APPEND _AVE_WINDOWS_INSTALL_TARGETS ave_gui)
+    endif()
+    if(CMAKE_CROSSCOMPILING)
+        # RUNTIME_DEPENDENCIES needs a native toolchain to resolve DLLs.
+        install(TARGETS ${_AVE_WINDOWS_INSTALL_TARGETS}
+            RUNTIME DESTINATION bin)
+    else()
+        install(TARGETS ${_AVE_WINDOWS_INSTALL_TARGETS}
+            RUNTIME_DEPENDENCIES
+                PRE_EXCLUDE_REGEXES "api-ms-.*" "ext-ms-.*"
+                POST_EXCLUDE_REGEXES ".*[\\/][Ss]ystem32[\\/].*"
+            RUNTIME DESTINATION bin
+        )
+    endif()
+    if(ONNXRUNTIME_RUNTIME_DLLS)
+        install(FILES ${ONNXRUNTIME_RUNTIME_DLLS} DESTINATION bin)
+    endif()
+    # Runtime shell-outs: ffmpeg/ffprobe CLI and glslc next to the exe
+    # are found first by process_observer's own-directory lookup.
+    foreach(_ave_tool IN ITEMS
+            "${AVE_FFMPEG_CLI_EXECUTABLE}"
+            "${AVE_FFPROBE_CLI_EXECUTABLE}"
+            "${AVE_GLSL_COMPILER_EXECUTABLE}")
+        if(_ave_tool AND EXISTS "${_ave_tool}")
+            install(PROGRAMS "${_ave_tool}" DESTINATION bin)
+        endif()
+    endforeach()
+else()
 
 set(AVE_INSTALL_DOC_DIR "${CMAKE_INSTALL_DATADIR}/doc/amd-video-enhancer")
 set(AVE_INSTALL_LICENSE_DIR "${CMAKE_INSTALL_DATADIR}/licenses/amd-video-enhancer")
@@ -990,3 +1268,5 @@ add_custom_target(portable_bundle
             --bundle-name "${AVE_PORTABLE_BUNDLE_NAME}"
     DEPENDS portable_stage
     COMMENT "Creating a compressed portable AMD Video Enhancer bundle")
+
+endif()  # WIN32 install layout

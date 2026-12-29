@@ -1,4 +1,11 @@
+// ONNX Runtime image-inference backend, shared by the ROCm/HIP
+// execution provider (Linux) and the DirectML execution provider
+// (Windows). The model/session/frame-loop logic is identical; only
+// provider registration, availability probing and naming differ.
 #include "ave/backends/rocm_hip_backend.hpp"
+
+#include "ave/backends/directml_backend.hpp"
+#include "ave/platform.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -21,12 +28,59 @@
 #include "ave/tensor_contract.hpp"
 #include "ave/video_probe.hpp"
 
-#ifdef AVE_HAVE_ONNXRUNTIME_ROCM
+#ifdef AVE_HAVE_ONNXRUNTIME
 #  include <onnxruntime/onnxruntime_cxx_api.h>
+#endif
+#ifdef AVE_HAVE_ONNXRUNTIME_DIRECTML
+#  include <onnxruntime/dml_provider_factory.h>
 #endif
 
 namespace ave {
 namespace {
+
+enum class OrtProvider {
+    Rocm,
+    DirectMl
+};
+
+BackendType backendTypeFor(const OrtProvider provider) {
+    return provider == OrtProvider::DirectMl ? BackendType::DirectMl
+                                              : BackendType::RocmHip;
+}
+
+const char* ortProviderDisplayName(const OrtProvider provider) {
+    return provider == OrtProvider::DirectMl ? "DirectML (ONNX Runtime)"
+                                              : "ROCm/HIP (ONNX Runtime)";
+}
+
+const char* ortProviderShortName(const OrtProvider provider) {
+    return provider == OrtProvider::DirectMl ? "DirectML" : "ROCm/HIP";
+}
+
+const char* ortProviderLogTag(const OrtProvider provider) {
+    return provider == OrtProvider::DirectMl ? "directml" : "rocm-hip";
+}
+
+const char* ortProviderBuildOption(const OrtProvider provider) {
+    return provider == OrtProvider::DirectMl
+        ? "AVE_HAVE_ONNXRUNTIME_DIRECTML"
+        : "AVE_HAVE_ONNXRUNTIME_ROCM";
+}
+
+bool ortProviderCompiledIn(const OrtProvider provider) {
+    if (provider == OrtProvider::DirectMl) {
+#ifdef AVE_HAVE_ONNXRUNTIME_DIRECTML
+        return true;
+#else
+        return false;
+#endif
+    }
+#ifdef AVE_HAVE_ONNXRUNTIME_ROCM
+    return true;
+#else
+    return false;
+#endif
+}
 
 bool pathHasMxrExtension(const std::string& path) {
     if (path.size() < 4) {
@@ -52,7 +106,16 @@ std::optional<int> readNonNegativeEnvInt(const char* name) {
     return static_cast<int>(value);
 }
 
-std::optional<int> preferredRocmGpuIndexFromEnv() {
+std::optional<int> preferredOrtGpuIndexFromEnv(const OrtProvider provider) {
+    if (provider == OrtProvider::DirectMl) {
+        // DirectML device ids are DXGI adapter indices.
+        if (const auto explicitIndex =
+                readNonNegativeEnvInt("AVE_ORT_DIRECTML_DEVICE_INDEX");
+            explicitIndex.has_value()) {
+            return explicitIndex;
+        }
+        return readNonNegativeEnvInt("AVE_GPU_INDEX");
+    }
     if (const auto explicitIndex = readNonNegativeEnvInt("AVE_ORT_ROCM_DEVICE_INDEX");
         explicitIndex.has_value()) {
         return explicitIndex;
@@ -60,19 +123,19 @@ std::optional<int> preferredRocmGpuIndexFromEnv() {
     return preferredAmdDeviceIndexFromEnv();
 }
 
-bool stageSupportedByRocmHip(const StageKind kind) {
+bool stageSupportedByOrt(const StageKind kind) {
     return kind != StageKind::Interpolate && kind != StageKind::Stereo3D;
 }
 
-std::string defaultModelIdFor(const StageKind kind) {
-    if (const auto* preferred = preferredBackendModelForStage(kind, BackendType::RocmHip);
+std::string defaultModelIdFor(const StageKind kind, const BackendType backend) {
+    if (const auto* preferred = preferredBackendModelForStage(kind, backend);
         preferred != nullptr) {
         return preferred->id;
     }
     return {};
 }
 
-std::string resolveModelId(const EnhancementStage& stage) {
+std::string resolveModelId(const EnhancementStage& stage, const BackendType backend) {
     const auto it = stage.params.find("model");
     if (it != stage.params.end()) {
         if (const auto* modelId = std::get_if<std::string>(&it->second);
@@ -80,10 +143,10 @@ std::string resolveModelId(const EnhancementStage& stage) {
             return *modelId;
         }
     }
-    return defaultModelIdFor(stage.kind);
+    return defaultModelIdFor(stage.kind, backend);
 }
 
-std::string resolveModelPath(const EnhancementStage& stage) {
+std::string resolveModelPath(const EnhancementStage& stage, const BackendType backend) {
     const auto pathIt = stage.params.find("model_path");
     if (pathIt != stage.params.end()) {
         if (const auto* explicitPath = std::get_if<std::string>(&pathIt->second);
@@ -92,7 +155,7 @@ std::string resolveModelPath(const EnhancementStage& stage) {
         }
     }
 
-    const std::string modelId = resolveModelId(stage);
+    const std::string modelId = resolveModelId(stage, backend);
     if (modelId.empty()) {
         return {};
     }
@@ -111,12 +174,12 @@ std::string resolveModelPath(const EnhancementStage& stage) {
     return {};
 }
 
-std::string cacheKeyForStage(const EnhancementStage& stage) {
-    const std::string modelPath = resolveModelPath(stage);
+std::string cacheKeyForStage(const EnhancementStage& stage, const BackendType backend) {
+    const std::string modelPath = resolveModelPath(stage, backend);
     if (!modelPath.empty()) {
         return modelPath;
     }
-    return resolveModelId(stage);
+    return resolveModelId(stage, backend);
 }
 
 std::string toLowerCopy(std::string value) {
@@ -127,13 +190,33 @@ std::string toLowerCopy(std::string value) {
     return value;
 }
 
-bool onnxRuntimeProviderLooksAvailable() {
-#ifdef AVE_HAVE_ONNXRUNTIME_ROCM
+
+#ifdef AVE_HAVE_ONNXRUNTIME_DIRECTML
+// ONNX Runtime 1.24 removed the C++ SessionOptions::
+// AppendExecutionProvider_DML helper; the C entry point from
+// dml_provider_factory.h is the supported registration path.
+void appendDirectMlProvider(Ort::SessionOptions& options, const int deviceId) {
+    OrtStatus* status =
+        OrtSessionOptionsAppendExecutionProvider_DML(static_cast<OrtSessionOptions*>(options), deviceId);
+    if (status != nullptr) {
+        const std::string message = Ort::GetApi().GetErrorMessage(status);
+        Ort::GetApi().ReleaseStatus(status);
+        throw std::runtime_error(message);
+    }
+}
+#endif
+
+bool onnxRuntimeProviderLooksAvailable(const OrtProvider provider) {
+#ifndef AVE_HAVE_ONNXRUNTIME
+    (void)provider;
+#endif
+#ifdef AVE_HAVE_ONNXRUNTIME
+    const char* needle = provider == OrtProvider::DirectMl ? "dml" : "rocm";
     try {
         const auto providers = Ort::GetAvailableProviders();
         return std::any_of(providers.begin(), providers.end(),
-                           [](const std::string& provider) {
-                               return toLowerCopy(provider).find("rocm") != std::string::npos;
+                           [needle](const std::string& name) {
+                               return toLowerCopy(name).find(needle) != std::string::npos;
                            });
     } catch (...) {
         return false;
@@ -143,6 +226,7 @@ bool onnxRuntimeProviderLooksAvailable() {
 #endif
 }
 
+#ifdef AVE_HAVE_ONNXRUNTIME
 TensorDtype tensorDtypeFromOnnxType(const ONNXTensorElementDataType type) {
     switch (type) {
         case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT:
@@ -240,16 +324,16 @@ bool resolveImageTensorShape(const std::vector<std::int64_t>& dims,
             return false;
         }
     } else {
-        error = "Only 3D/4D image tensors are supported by the ROCm/HIP backend.";
+        error = "Only 3D/4D image tensors are supported by the ONNX Runtime backend.";
         return false;
     }
 
     if (shape.batch != 1) {
-        error = "Only batch size 1 image models are supported by the ROCm/HIP backend.";
+        error = "Only batch size 1 image models are supported by the ONNX Runtime backend.";
         return false;
     }
     if (shape.channels != 3) {
-        error = "Only 3-channel RGB image models are supported by the ROCm/HIP backend.";
+        error = "Only 3-channel RGB image models are supported by the ONNX Runtime backend.";
         return false;
     }
     if (shape.height <= 0 || shape.width <= 0) {
@@ -264,7 +348,7 @@ T normalisedTensorValue(const float value) {
     return static_cast<T>(value);
 }
 
-#ifdef AVE_HAVE_ONNXRUNTIME_ROCM
+#ifdef AVE_HAVE_ONNXRUNTIME
 template <>
 Ort::Float16_t normalisedTensorValue<Ort::Float16_t>(const float value) {
     return Ort::Float16_t(value);
@@ -418,7 +502,10 @@ bool resizeRgbBufferBilinear(const std::vector<std::uint8_t>& input,
     return true;
 }
 
+#endif  // AVE_HAVE_ONNXRUNTIME
+
 void resolveDesiredOutputSize(const EnhancementStage& stage,
+                              const BackendType backend,
                               const int inputWidth,
                               const int inputHeight,
                               int& outputWidth,
@@ -439,7 +526,7 @@ void resolveDesiredOutputSize(const EnhancementStage& stage,
     }
 
     if (outputWidth == inputWidth || outputHeight == inputHeight) {
-        const std::string modelId = resolveModelId(stage);
+        const std::string modelId = resolveModelId(stage, backend);
         if (const auto* entry = catalogEntryById(modelId);
             entry != nullptr && entry->scale > 1) {
             if (outputWidth == inputWidth) {
@@ -452,9 +539,33 @@ void resolveDesiredOutputSize(const EnhancementStage& stage,
     }
 }
 
+class OrtImageBackend final : public IAcceleratorBackend {
+  public:
+    explicit OrtImageBackend(OrtProvider provider);
+    ~OrtImageBackend() override;
+
+    BackendType type() const override;
+    std::string name() const override;
+    bool isAvailable(std::string& reason) const override;
+    bool initialize(std::string& error) override;
+    StageResult runStage(const EnhancementStage& stage, std::string& error) override;
+    StageResult processVideoFile(
+        const EnhancementStage& stage,
+        const std::string& inputVideo,
+        const std::string& outputVideo,
+        const FrameProgressCb& progressCb,
+        std::string& error,
+        const ProcessVideoOptions& opts = {}) override;
+
+  private:
+    OrtProvider provider_;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 }  // namespace
 
-#ifdef AVE_HAVE_ONNXRUNTIME_ROCM
+#ifdef AVE_HAVE_ONNXRUNTIME
 
 struct OrtSessionBundle {
     Ort::Session session{nullptr};
@@ -470,8 +581,14 @@ struct OrtSessionBundle {
     std::vector<std::int64_t> outputDims;
 };
 
-struct RocmHipBackend::Impl {
-    Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "ave-rocm-hip"};
+struct OrtImageBackend::Impl {
+    explicit Impl(const OrtProvider provider)
+        : provider(provider),
+          env(ORT_LOGGING_LEVEL_WARNING,
+              provider == OrtProvider::DirectMl ? "ave-directml" : "ave-rocm-hip") {}
+
+    OrtProvider provider;
+    Ort::Env env;
     bool initialised = false;
     int gpuIdx = 0;
     std::mutex mtx;
@@ -485,7 +602,8 @@ struct RocmHipBackend::Impl {
             return true;
         }
         if (modelPath.empty()) {
-            error = "No ONNX model path was resolved for ROCm/HIP inference.";
+            error = std::string("No ONNX model path was resolved for ")
+                + ortProviderShortName(provider) + " inference.";
             return false;
         }
         if (!std::filesystem::exists(modelPath)) {
@@ -500,16 +618,44 @@ struct RocmHipBackend::Impl {
         try {
             Ort::SessionOptions options;
             options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+            // Sequential execution is required by DirectML and harmless
+            // for ROCm; this backend runs one frame at a time anyway.
             options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
 
-            OrtROCMProviderOptions providerOptions;
-            providerOptions.device_id = gpuIdx;
-            providerOptions.do_copy_in_default_stream = 1;
-            options.AppendExecutionProvider_ROCM(providerOptions);
+            if (provider == OrtProvider::DirectMl) {
+#ifdef AVE_HAVE_ONNXRUNTIME_DIRECTML
+                // DirectML also requires the memory pattern to be off:
+                // input shapes here are dynamic (frame-sized).
+                options.DisableMemPattern();
+                appendDirectMlProvider(options, gpuIdx);
+#else
+                error = "DirectML ONNX Runtime backend is not compiled in "
+                        "this build (AVE_HAVE_ONNXRUNTIME_DIRECTML=OFF).";
+                return false;
+#endif
+            } else {
+#ifdef AVE_HAVE_ONNXRUNTIME_ROCM
+                OrtROCMProviderOptions providerOptions;
+                providerOptions.device_id = gpuIdx;
+                providerOptions.do_copy_in_default_stream = 1;
+                options.AppendExecutionProvider_ROCM(providerOptions);
+#else
+                error = "ROCm/HIP ONNX Runtime backend is not compiled in "
+                        "this build (AVE_HAVE_ONNXRUNTIME_ROCM=OFF).";
+                return false;
+#endif
+            }
 
+#ifdef _WIN32
+            // ORTCHAR_T is wchar_t on Windows.
+            bundle->session = Ort::Session(
+                env, platform::utf8ToWide(modelPath).c_str(), options);
+#else
             bundle->session = Ort::Session(env, modelPath.c_str(), options);
+#endif
         } catch (const std::exception& ex) {
-            error = "Unable to create ONNX Runtime ROCm session for '" + modelPath
+            error = std::string("Unable to create ONNX Runtime ")
+                + ortProviderShortName(provider) + " session for '" + modelPath
                 + "': " + ex.what();
             return false;
         }
@@ -517,7 +663,7 @@ struct RocmHipBackend::Impl {
         const std::size_t inputCount = bundle->session.GetInputCount();
         const std::size_t outputCount = bundle->session.GetOutputCount();
         if (inputCount != 1 || outputCount != 1) {
-            error = "ROCm/HIP backend currently supports single-input, single-output image models only.";
+            error = "ONNX Runtime backend currently supports single-input, single-output image models only.";
             return false;
         }
 
@@ -529,7 +675,7 @@ struct RocmHipBackend::Impl {
 
         const auto inputTypeInfo = bundle->session.GetInputTypeInfo(0);
         if (inputTypeInfo.GetONNXType() != ONNX_TYPE_TENSOR) {
-            error = "ROCm/HIP backend only supports tensor model inputs.";
+            error = "ONNX Runtime backend only supports tensor model inputs.";
             return false;
         }
         const auto inputTensorInfo = inputTypeInfo.GetTensorTypeAndShapeInfo();
@@ -541,14 +687,14 @@ struct RocmHipBackend::Impl {
             return false;
         }
         if (bundle->inputDtype != TensorDtype::Fp32 && bundle->inputDtype != TensorDtype::Fp16) {
-            error = "Unsupported ONNX input tensor type for ROCm/HIP backend: "
+            error = "Unsupported ONNX input tensor type for ONNX Runtime backend: "
                 + onnxTensorTypeName(inputTensorInfo.GetElementType());
             return false;
         }
 
         const auto outputTypeInfo = bundle->session.GetOutputTypeInfo(0);
         if (outputTypeInfo.GetONNXType() != ONNX_TYPE_TENSOR) {
-            error = "ROCm/HIP backend only supports tensor model outputs.";
+            error = "ONNX Runtime backend only supports tensor model outputs.";
             return false;
         }
         const auto outputTensorInfo = outputTypeInfo.GetTensorTypeAndShapeInfo();
@@ -559,7 +705,7 @@ struct RocmHipBackend::Impl {
             bundle->outputLayoutHint = bundle->inputLayout;
         }
         if (bundle->outputDtype != TensorDtype::Fp32 && bundle->outputDtype != TensorDtype::Fp16) {
-            error = "Unsupported ONNX output tensor type for ROCm/HIP backend: "
+            error = "Unsupported ONNX output tensor type for ONNX Runtime backend: "
                 + onnxTensorTypeName(outputTensorInfo.GetElementType());
             return false;
         }
@@ -571,84 +717,129 @@ struct RocmHipBackend::Impl {
 
 #else
 
-struct RocmHipBackend::Impl {
+struct OrtImageBackend::Impl {
+    explicit Impl(const OrtProvider provider) : provider(provider) {}
+
+    OrtProvider provider;
     bool initialised = false;
     int gpuIdx = 0;
     std::mutex mtx;
 
     bool loadSession(const std::string&, const std::string&, const std::string&, std::string& error) {
-        error = "ROCm/HIP ONNX Runtime backend is not compiled in this build (AVE_HAVE_ONNXRUNTIME_ROCM=OFF).";
+        error = std::string(ortProviderDisplayName(provider))
+            + " backend is not compiled in this build ("
+            + ortProviderBuildOption(provider) + "=OFF).";
         return false;
     }
 };
 
 #endif
 
-RocmHipBackend::RocmHipBackend() : impl_(std::make_unique<Impl>()) {}
-RocmHipBackend::~RocmHipBackend() = default;
+OrtImageBackend::OrtImageBackend(const OrtProvider provider)
+    : provider_(provider), impl_(std::make_unique<Impl>(provider)) {}
+OrtImageBackend::~OrtImageBackend() = default;
 
-BackendType RocmHipBackend::type() const {
-    return BackendType::RocmHip;
+BackendType OrtImageBackend::type() const {
+    return backendTypeFor(provider_);
 }
 
-std::string RocmHipBackend::name() const {
-    return "ROCm/HIP (ONNX Runtime)";
+std::string OrtImageBackend::name() const {
+    return ortProviderDisplayName(provider_);
 }
 
-bool RocmHipBackend::isAvailable(std::string& reason) const {
-#ifndef AVE_HAVE_ONNXRUNTIME_ROCM
-    reason = "ROCm/HIP ONNX Runtime backend is not compiled in this build (AVE_HAVE_ONNXRUNTIME_ROCM=OFF).";
-    return false;
+bool OrtImageBackend::isAvailable(std::string& reason) const {
+    if (!ortProviderCompiledIn(provider_)) {
+        reason = std::string(ortProviderDisplayName(provider_))
+            + " backend is not compiled in this build ("
+            + ortProviderBuildOption(provider_) + "=OFF).";
+        return false;
+    }
+#ifndef AVE_HAVE_ONNXRUNTIME
+    return false;  // unreachable: ortProviderCompiledIn covers it
 #else
-    const auto snapshot = probeAmdRuntimeSnapshot();
-    if (!snapshot.rocmRootPresent) {
-        reason = "ROCm root was not detected.";
-        return false;
-    }
-    if (!snapshot.kfdDevicePresent || !snapshot.kfdAccessible) {
-        reason = "ROCm kernel device access is unavailable (/dev/kfd missing or inaccessible).";
-        return false;
-    }
-    if (!snapshot.hipRuntimePresent) {
-        reason = "HIP runtime library (libamdhip64.so) was not detected.";
-        return false;
-    }
-    if (!onnxRuntimeProviderLooksAvailable()) {
-        reason = "ONNX Runtime was found, but ROCMExecutionProvider is not available in this runtime.";
-        return false;
+    if (provider_ == OrtProvider::Rocm) {
+#ifdef AVE_HAVE_ONNXRUNTIME_ROCM
+        const auto snapshot = probeAmdRuntimeSnapshot();
+        if (!snapshot.rocmRootPresent) {
+            reason = "ROCm root was not detected.";
+            return false;
+        }
+        if (!snapshot.kfdDevicePresent || !snapshot.kfdAccessible) {
+            reason = "ROCm kernel device access is unavailable (/dev/kfd missing or inaccessible).";
+            return false;
+        }
+        if (!snapshot.hipRuntimePresent) {
+            reason = "HIP runtime library (libamdhip64.so) was not detected.";
+            return false;
+        }
+        if (!onnxRuntimeProviderLooksAvailable(provider_)) {
+            reason = "ONNX Runtime was found, but ROCMExecutionProvider is not available in this runtime.";
+            return false;
+        }
+        try {
+            Ort::SessionOptions options;
+            OrtROCMProviderOptions providerOptions;
+            providerOptions.device_id =
+                preferredOrtGpuIndexFromEnv(provider_).value_or(0);
+            options.AppendExecutionProvider_ROCM(providerOptions);
+        } catch (const std::exception& ex) {
+            reason = "ONNX Runtime ROCm execution provider could not be initialised: "
+                + std::string(ex.what());
+            return false;
+        }
+        reason = "ONNX Runtime ROCm execution provider detected and ready.";
+        return true;
+#else
+        return false;  // unreachable: ortProviderCompiledIn covers it
+#endif
     }
 
+    // DirectML: no ROCm/HIP runtime to probe. The provider being listed
+    // by ONNX Runtime and accepting registration is the readiness test;
+    // the actual DXGI adapter is chosen at session creation.
+#ifdef AVE_HAVE_ONNXRUNTIME_DIRECTML
+    if (!onnxRuntimeProviderLooksAvailable(provider_)) {
+        reason = "ONNX Runtime was found, but DmlExecutionProvider is not "
+                 "available in this runtime (a DirectML build of ONNX "
+                 "Runtime is required).";
+        return false;
+    }
     try {
         Ort::SessionOptions options;
-        OrtROCMProviderOptions providerOptions;
-        providerOptions.device_id = preferredRocmGpuIndexFromEnv().value_or(0);
-        options.AppendExecutionProvider_ROCM(providerOptions);
+        options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+        options.DisableMemPattern();
+        appendDirectMlProvider(
+            options, preferredOrtGpuIndexFromEnv(provider_).value_or(0));
     } catch (const std::exception& ex) {
-        reason = "ONNX Runtime ROCm execution provider could not be initialised: " + std::string(ex.what());
+        reason = "ONNX Runtime DirectML execution provider could not be "
+                 "initialised: " + std::string(ex.what());
         return false;
     }
-
-    reason = "ONNX Runtime ROCm execution provider detected and ready.";
+    reason = "ONNX Runtime DirectML execution provider detected and ready.";
     return true;
+#else
+    return false;  // unreachable: ortProviderCompiledIn covers it
+#endif
 #endif
 }
 
-bool RocmHipBackend::initialize(std::string& error) {
+bool OrtImageBackend::initialize(std::string& error) {
     std::string reason;
     if (!isAvailable(reason)) {
-        error = "ROCm/HIP init: " + reason;
+        error = std::string(ortProviderShortName(provider_)) + " init: " + reason;
         return false;
     }
-    impl_->gpuIdx = preferredRocmGpuIndexFromEnv().value_or(0);
+    impl_->gpuIdx = preferredOrtGpuIndexFromEnv(provider_).value_or(0);
     impl_->initialised = true;
-    std::cout << "[backend] ROCm/HIP ONNX Runtime initialised on GPU " << impl_->gpuIdx << std::endl;
+    std::cout << "[backend] " << ortProviderDisplayName(provider_)
+              << " initialised on GPU " << impl_->gpuIdx << std::endl;
     return true;
 }
 
-StageResult RocmHipBackend::runStage(const EnhancementStage& stage, std::string& error) {
-    if (!stageSupportedByRocmHip(stage.kind)) {
-        std::cout << "[rocm-hip] " << toString(stage.kind)
-                  << " is not currently supported by the ROCm/HIP backend — deferring."
+StageResult OrtImageBackend::runStage(const EnhancementStage& stage, std::string& error) {
+    if (!stageSupportedByOrt(stage.kind)) {
+        std::cout << "[" << ortProviderLogTag(provider_) << "] " << toString(stage.kind)
+                  << " is not currently supported by the " << ortProviderShortName(provider_) << " backend — deferring."
                   << std::endl;
         return StageResult::Deferred;
     }
@@ -661,47 +852,52 @@ StageResult RocmHipBackend::runStage(const EnhancementStage& stage, std::string&
         }
     }
 
-    const std::string modelId = resolveModelId(stage);
-    const std::string modelPath = resolveModelPath(stage);
+    const std::string modelId = resolveModelId(stage, type());
+    const std::string modelPath = resolveModelPath(stage, type());
     if (modelId.empty() || modelPath.empty()) {
-        std::cout << "[rocm-hip] no usable ONNX model resolved for " << toString(stage.kind)
+        std::cout << "[" << ortProviderLogTag(provider_)
+                  << "] no usable ONNX model resolved for " << toString(stage.kind)
                   << " — deferring to FFmpeg filter chain." << std::endl;
         return StageResult::Deferred;
     }
 
-    const std::string cacheKey = cacheKeyForStage(stage);
+    const std::string cacheKey = cacheKeyForStage(stage, type());
     {
         std::lock_guard<std::mutex> lock(impl_->mtx);
         if (!impl_->loadSession(cacheKey, modelId, modelPath, error)) {
-            std::cerr << "[rocm-hip] model load failed for stage '" << toString(stage.kind)
+            std::cerr << "[" << ortProviderLogTag(provider_)
+                      << "] model load failed for stage '" << toString(stage.kind)
                       << "': " << error << "\n  → Deferring to FFmpeg filter chain." << std::endl;
             error.clear();
             return StageResult::Deferred;
         }
     }
 
-    std::cout << "[rocm-hip] stage=" << toString(stage.kind) << " model=" << modelId
+    std::cout << "[" << ortProviderLogTag(provider_) << "] stage="
+              << toString(stage.kind) << " model=" << modelId
               << " — AI inference will run via processVideoFile() during encode." << std::endl;
     return StageResult::Deferred;
 }
 
-StageResult RocmHipBackend::processVideoFile(
+StageResult OrtImageBackend::processVideoFile(
         const EnhancementStage& stage,
         const std::string& inputVideo,
         const std::string& outputVideo,
         const FrameProgressCb& progressCb,
         std::string& error,
         const ProcessVideoOptions& opts) {
-#ifndef AVE_HAVE_ONNXRUNTIME_ROCM
+#ifndef AVE_HAVE_ONNXRUNTIME
     (void)stage;
     (void)inputVideo;
     (void)outputVideo;
     (void)progressCb;
     (void)opts;
-    error = "ROCm/HIP ONNX Runtime backend is not compiled in this build (AVE_HAVE_ONNXRUNTIME_ROCM=OFF).";
+    error = std::string(ortProviderDisplayName(provider_))
+        + " backend is not compiled in this build ("
+        + ortProviderBuildOption(provider_) + "=OFF).";
     return StageResult::Deferred;
 #else
-    if (!stageSupportedByRocmHip(stage.kind)) {
+    if (!stageSupportedByOrt(stage.kind)) {
         error.clear();
         return StageResult::Deferred;
     }
@@ -711,8 +907,8 @@ StageResult RocmHipBackend::processVideoFile(
         }
     }
 
-    const std::string modelId = resolveModelId(stage);
-    const std::string modelPath = resolveModelPath(stage);
+    const std::string modelId = resolveModelId(stage, type());
+    const std::string modelPath = resolveModelPath(stage, type());
     if (modelId.empty() || modelPath.empty()) {
         error.clear();
         return StageResult::Deferred;
@@ -720,7 +916,7 @@ StageResult RocmHipBackend::processVideoFile(
 
     OrtSessionBundle* bundle = nullptr;
     {
-        const std::string cacheKey = cacheKeyForStage(stage);
+        const std::string cacheKey = cacheKeyForStage(stage, type());
         std::lock_guard<std::mutex> lock(impl_->mtx);
         if (!impl_->loadSession(cacheKey, modelId, modelPath, error)) {
             error.clear();
@@ -740,7 +936,7 @@ StageResult RocmHipBackend::processVideoFile(
 
     int desiredOutputWidth = inputWidth;
     int desiredOutputHeight = inputHeight;
-    resolveDesiredOutputSize(stage, inputWidth, inputHeight,
+    resolveDesiredOutputSize(stage, type(), inputWidth, inputHeight,
                              desiredOutputWidth, desiredOutputHeight);
 
     ImageTensorShape inputTensorShape;
@@ -753,7 +949,8 @@ StageResult RocmHipBackend::processVideoFile(
         return StageResult::Error;
     }
 
-    std::cout << "[rocm-hip] processVideoFile: " << inputWidth << "x" << inputHeight
+    std::cout << "[" << ortProviderLogTag(provider_) << "] processVideoFile: "
+              << inputWidth << "x" << inputHeight
               << " → " << desiredOutputWidth << "x" << desiredOutputHeight
               << " fps=" << inputFps
               << " frames=" << totalFrames << std::endl;
@@ -768,8 +965,8 @@ StageResult RocmHipBackend::processVideoFile(
     loopOptions.fps = inputFps;
     loopOptions.fallbackFps = 25.0;
     loopOptions.totalFrames = totalFrames;
-    loopOptions.backendTag = "rocm-hip";
-    loopOptions.progressLabel = "ROCm/HIP";
+    loopOptions.backendTag = ortProviderLogTag(provider_);
+    loopOptions.progressLabel = ortProviderShortName(provider_);
     loopOptions.noFramesError = "No frames decoded from input video.";
     loopOptions.preferredSourceMode = frame_io::RgbVideoSourceMode::VulkanTransfer;
     loopOptions.allowSourceFallback = true;
@@ -840,7 +1037,9 @@ StageResult RocmHipBackend::processVideoFile(
                                               outputNames.data(),
                                               outputNames.size());
             } catch (const std::exception& ex) {
-                loopError = "ONNX Runtime ROCm inference failed: " + std::string(ex.what());
+                loopError = std::string("ONNX Runtime ")
+                    + ortProviderShortName(provider_) + " inference failed: "
+                    + ex.what();
                 return false;
             }
 
@@ -908,10 +1107,68 @@ StageResult RocmHipBackend::processVideoFile(
         impl_->sessions.clear();
     }
 
-    std::cout << "[rocm-hip] processVideoFile: processed " << loopResult.frameCount
+    std::cout << "[" << ortProviderLogTag(provider_)
+              << "] processVideoFile: processed " << loopResult.frameCount
               << " frames → " << outputVideo << std::endl;
     return loopResult.stageResult;
 #endif
+}
+
+
+// ─────────────────────────────────────────────────────────────────
+// Public backend classes: thin wrappers selecting the provider.
+// ─────────────────────────────────────────────────────────────────
+
+struct RocmHipBackend::Impl {
+    OrtImageBackend backend{OrtProvider::Rocm};
+};
+
+RocmHipBackend::RocmHipBackend() : impl_(std::make_unique<Impl>()) {}
+RocmHipBackend::~RocmHipBackend() = default;
+BackendType RocmHipBackend::type() const { return impl_->backend.type(); }
+std::string RocmHipBackend::name() const { return impl_->backend.name(); }
+bool RocmHipBackend::isAvailable(std::string& reason) const {
+    return impl_->backend.isAvailable(reason);
+}
+bool RocmHipBackend::initialize(std::string& error) {
+    return impl_->backend.initialize(error);
+}
+StageResult RocmHipBackend::runStage(const EnhancementStage& stage,
+                                     std::string& error) {
+    return impl_->backend.runStage(stage, error);
+}
+StageResult RocmHipBackend::processVideoFile(
+        const EnhancementStage& stage, const std::string& inputVideo,
+        const std::string& outputVideo, const FrameProgressCb& progressCb,
+        std::string& error, const ProcessVideoOptions& opts) {
+    return impl_->backend.processVideoFile(stage, inputVideo, outputVideo,
+                                           progressCb, error, opts);
+}
+
+struct DirectMlBackend::Impl {
+    OrtImageBackend backend{OrtProvider::DirectMl};
+};
+
+DirectMlBackend::DirectMlBackend() : impl_(std::make_unique<Impl>()) {}
+DirectMlBackend::~DirectMlBackend() = default;
+BackendType DirectMlBackend::type() const { return impl_->backend.type(); }
+std::string DirectMlBackend::name() const { return impl_->backend.name(); }
+bool DirectMlBackend::isAvailable(std::string& reason) const {
+    return impl_->backend.isAvailable(reason);
+}
+bool DirectMlBackend::initialize(std::string& error) {
+    return impl_->backend.initialize(error);
+}
+StageResult DirectMlBackend::runStage(const EnhancementStage& stage,
+                                      std::string& error) {
+    return impl_->backend.runStage(stage, error);
+}
+StageResult DirectMlBackend::processVideoFile(
+        const EnhancementStage& stage, const std::string& inputVideo,
+        const std::string& outputVideo, const FrameProgressCb& progressCb,
+        std::string& error, const ProcessVideoOptions& opts) {
+    return impl_->backend.processVideoFile(stage, inputVideo, outputVideo,
+                                           progressCb, error, opts);
 }
 
 }  // namespace ave

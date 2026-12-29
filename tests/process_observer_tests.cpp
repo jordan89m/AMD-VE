@@ -20,8 +20,33 @@ bool commandSucceeds(const std::string& command) {
     return std::system(command.c_str()) == 0;
 }
 
+// Shell snippets differ between POSIX sh and cmd.exe; the behaviour
+// under test (line splitting, env overrides, exit codes, quoting) is
+// the same.
+#if defined(_WIN32)
+constexpr const char* kEchoTwoLines = "echo alpha& echo beta";
+constexpr const char* kEchoEnvVar =
+    "echo %AVE_PROCESS_OBSERVER_TEST_VAR%";
+constexpr const char* kEchoCaptureEnvVar =
+    "echo %AVE_PROCESS_OBSERVER_CAPTURE_VAR%";
+constexpr const char* kEchoGammaExit7 = "echo gamma& exit 7";
+constexpr const char* kEchoDeltaExit9 = "echo delta& exit 9";
+constexpr const char* kFfmpegProbe = "where ffmpeg >NUL 2>&1";
+constexpr const char* kShellName = "cmd";
+#else
+constexpr const char* kEchoTwoLines = "printf 'alpha\\nbeta\\n'";
+constexpr const char* kEchoEnvVar =
+    "printf '%s\\n' \"$AVE_PROCESS_OBSERVER_TEST_VAR\"";
+constexpr const char* kEchoCaptureEnvVar =
+    "printf '%s' \"$AVE_PROCESS_OBSERVER_CAPTURE_VAR\"";
+constexpr const char* kEchoGammaExit7 = "printf 'gamma\\n'; exit 7";
+constexpr const char* kEchoDeltaExit9 = "printf 'delta'; exit 9";
+constexpr const char* kFfmpegProbe = "command -v ffmpeg >/dev/null 2>&1";
+constexpr const char* kShellName = "sh";
+#endif
+
 std::filesystem::path prepareTestClip() {
-    if (!commandSucceeds("command -v ffmpeg >/dev/null 2>&1")) {
+    if (!commandSucceeds(kFfmpegProbe)) {
         return {};
     }
 
@@ -35,7 +60,8 @@ std::filesystem::path prepareTestClip() {
     const std::string createVideoCommand =
         "ffmpeg -hide_banner -loglevel error -y "
         "-f lavfi -i testsrc=size=4x2:rate=2 "
-        "-frames:v 2 -pix_fmt yuv420p \"" + videoPath.string() + "\"";
+        "-frames:v 2 -pix_fmt yuv420p " +
+        ave::process_observer::quoteShellArg(videoPath.string());
     check(commandSucceeds(createVideoCommand),
           "ffmpeg should create the process observer test clip");
     return videoPath;
@@ -51,7 +77,7 @@ void cleanupArtifacts() {
 void testRunObservedCommandSplitsLines() {
     std::vector<std::string> lines;
     const int rc = ave::process_observer::runObservedCommand(
-        "printf 'alpha\\nbeta\\n'",
+        kEchoTwoLines,
         [&](const std::string& line) {
             lines.push_back(line);
         });
@@ -65,7 +91,7 @@ void testRunObservedCommandSplitsLines() {
 void testRunObservedCommandSupportsEnvOverrides() {
     std::vector<std::string> lines;
     const int rc = ave::process_observer::runObservedCommand(
-        "printf '%s\\n' \"$AVE_PROCESS_OBSERVER_TEST_VAR\"",
+        kEchoEnvVar,
         {{"AVE_PROCESS_OBSERVER_TEST_VAR", "process-env-ok"}},
         [&](const std::string& line) {
             lines.push_back(line);
@@ -80,32 +106,42 @@ void testRunObservedCommandSupportsEnvOverrides() {
 void testCaptureCommandStdoutSupportsEnvOverrides() {
     int exitCode = -1;
     const auto output = ave::process_observer::captureCommandStdout(
-        "printf '%s' \"$AVE_PROCESS_OBSERVER_CAPTURE_VAR\"",
+        kEchoCaptureEnvVar,
         {{"AVE_PROCESS_OBSERVER_CAPTURE_VAR", "capture-env-ok"}},
         exitCode);
 
     check(output.has_value(), "env-aware captureCommandStdout should capture command output");
     check(exitCode == 0, "env-aware captureCommandStdout should return the exit status");
-    check(*output == "capture-env-ok",
+    check(ave::process_observer::trimOutput(*output) == "capture-env-ok",
           "env-aware captureCommandStdout should apply environment overrides");
 }
 
     void testRunCommandArgsCapturesOutput() {
         ave::process_observer::CommandResult result;
         std::string error;
-        check(ave::process_observer::runCommandArgs({"printf", "arg-helper-ok"}, result, error),
+#if defined(_WIN32)
+        const std::vector<std::string> echoArgs = {"cmd", "/c", "echo", "arg-helper-ok"};
+#else
+        const std::vector<std::string> echoArgs = {"printf", "arg-helper-ok"};
+#endif
+        check(ave::process_observer::runCommandArgs(echoArgs, result, error),
             "runCommandArgs should launch a simple argv-based command");
         check(result.exitCode == 0,
             "runCommandArgs should preserve successful exit codes");
-        check(result.mergedOutput == "arg-helper-ok",
+        check(ave::process_observer::trimOutput(result.mergedOutput) == "arg-helper-ok",
             "runCommandArgs should capture merged stdout/stderr output");
     }
 
     void testRunCommandArgsSupportsEnvOverrides() {
         ave::process_observer::CommandResult result;
         std::string error;
+#if defined(_WIN32)
+        const std::vector<std::string> envArgs = {"cmd", "/c", "set"};
+#else
+        const std::vector<std::string> envArgs = {"env"};
+#endif
         check(ave::process_observer::runCommandArgs(
-              {"env"},
+              envArgs,
               {{"AVE_PROCESS_OBSERVER_ARG_ENV", "argv-env-ok"}},
               result,
               error),
@@ -119,7 +155,7 @@ void testCaptureCommandStdoutSupportsEnvOverrides() {
 void testCommandExitCodesAreNormalized() {
     std::vector<std::string> lines;
     const int rc = ave::process_observer::runObservedCommand(
-        "printf 'gamma\\n'; exit 7",
+        kEchoGammaExit7,
         [&](const std::string& line) {
             lines.push_back(line);
         });
@@ -131,26 +167,35 @@ void testCommandExitCodesAreNormalized() {
 
     int exitCode = -1;
     const auto output = ave::process_observer::captureCommandStdout(
-        "printf 'delta'; exit 9",
+        kEchoDeltaExit9,
         exitCode);
     check(output.has_value(),
           "captureCommandStdout should still capture output when the command exits non-zero");
     check(exitCode == 9,
           "captureCommandStdout should normalize shell exit codes");
-    check(*output == "delta",
+    check(ave::process_observer::trimOutput(*output) == "delta",
           "captureCommandStdout should preserve stdout for non-zero exits");
 }
 
 void testQuoteShellArgPreventsExpansion() {
     const std::string tricky = "space $HOME `echo nope` 'quoted'";
     int exitCode = -1;
+#if defined(_WIN32)
+    // cmd.exe echo would print the quotes themselves; for %~i strips
+    // them, which round-trips the quoted argument.
+    const std::string command =
+        "for %i in (" + ave::process_observer::quoteShellArg(tricky) +
+        ") do @echo %~i";
+#else
+    const std::string command =
+        "printf '%s' " + ave::process_observer::quoteShellArg(tricky);
+#endif
     const auto output = ave::process_observer::captureCommandStdout(
-        "printf '%s' " + ave::process_observer::quoteShellArg(tricky),
-        exitCode);
+        command, exitCode);
 
     check(output.has_value(), "quoteShellArg test should capture output");
     check(exitCode == 0, "quoteShellArg test command should succeed");
-    check(*output == tricky,
+    check(ave::process_observer::trimOutput(*output) == tricky,
           "quoteShellArg should preserve literal values without shell expansion");
 }
 
@@ -176,7 +221,7 @@ void testResolveCommandPathAndSummarizeDiagnostics() {
     check(!emptyPath.has_value(),
           "resolveCommandPath should reject empty command names");
 
-    const auto shPath = ave::process_observer::resolveCommandPath("sh");
+    const auto shPath = ave::process_observer::resolveCommandPath(kShellName);
     check(shPath.has_value(), "resolveCommandPath should find commands from PATH");
     check(!shPath->empty(), "resolved command path should not be empty");
     check(ave::process_observer::summarizeDiagnostics({}) == "",

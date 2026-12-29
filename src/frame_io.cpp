@@ -4,6 +4,7 @@
 #include "ave/frame_io.hpp"
 
 #include "ave/encoder_args.hpp"
+#include "ave/platform.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -149,7 +150,7 @@ class PipeHandle {
         if (pipe == nullptr) {
             return 0;
         }
-        return process_observer::normalizeShellExitCode(pclose(pipe));
+        return process_observer::normalizeShellExitCode(platform::pcloseShell(pipe));
     }
 
   private:
@@ -821,9 +822,9 @@ bool RgbVideoPipeSource::open(const std::string& path,
         cmd << "-t " << options.durationSec << ' ';
     }
     cmd << "-i " << quoteArg(path)
-        << " -f rawvideo -pix_fmt rgb24 pipe:1 2>/dev/null";
+        << " -f rawvideo -pix_fmt rgb24 pipe:1 2>" << platform::nullDevicePath();
 
-    impl_->pipe.reset(popen(cmd.str().c_str(), "r"));
+    impl_->pipe.reset(platform::popenShell(cmd.str(), /*writeMode=*/false));
     if (!impl_->pipe) {
         error = "Failed to open FFmpeg decode pipe for " + path;
         return false;
@@ -1239,12 +1240,12 @@ bool AsyncRgbVideoPipeEncoder::open(const RgbVideoPipeEncoderOptions& options,
     }
     encodeCmd << quoteArg(options.outputVideo) << ' ';
     if (impl_->logPath.empty()) {
-        encodeCmd << "2>/dev/null";
+        encodeCmd << "2>" << platform::nullDevicePath();
     } else {
         encodeCmd << "2> " << quoteArg(impl_->logPath.string());
     }
 
-    impl_->pipe.reset(popen(encodeCmd.str().c_str(), "w"));
+    impl_->pipe.reset(platform::popenShell(encodeCmd.str(), /*writeMode=*/true));
     if (!impl_->pipe) {
         error = "Failed to open FFmpeg encode pipe for " + options.outputVideo;
         return false;
@@ -1443,9 +1444,9 @@ bool extractVideoFrameRgb24(const std::string& path,
         cmd << "-ss " << timeSec << ' ';
     }
     cmd << "-i " << quoteArg(path)
-        << " -frames:v 1 -f rawvideo -pix_fmt rgb24 pipe:1 2>/dev/null";
+        << " -frames:v 1 -f rawvideo -pix_fmt rgb24 pipe:1 2>" << platform::nullDevicePath();
 
-    PipeHandle pipe(popen(cmd.str().c_str(), "r"));
+    PipeHandle pipe(platform::popenShell(cmd.str(), /*writeMode=*/false));
     if (!pipe) {
         error = "Failed to start FFmpeg while extracting a preview frame.";
         return false;
@@ -1493,9 +1494,9 @@ bool loadPngRgb24(const std::string& path,
 
     const std::string cmd =
         "ffmpeg -hide_banner -loglevel quiet -i " + quoteArg(path) +
-        " -f rawvideo -pix_fmt rgb24 -frames:v 1 pipe:1 2>/dev/null";
+        " -f rawvideo -pix_fmt rgb24 -frames:v 1 pipe:1 2>" + platform::nullDevicePath();
 
-    PipeHandle pipe(popen(cmd.c_str(), "r"));
+    PipeHandle pipe(platform::popenShell(cmd, /*writeMode=*/false));
     if (!pipe) {
         error = "Failed to start FFmpeg for frame loading: " + path;
         return false;
@@ -1533,9 +1534,9 @@ bool saveRgb24ToPng(const std::string& path,
         "ffmpeg -y -hide_banner -loglevel quiet "
         "-f rawvideo -pix_fmt rgb24 -s " +
         std::to_string(width) + "x" + std::to_string(height) +
-        " -i pipe:0 -frames:v 1 " + quoteArg(path) + " 2>/dev/null";
+        " -i pipe:0 -frames:v 1 " + quoteArg(path) + " 2>" + platform::nullDevicePath();
 
-    PipeHandle pipe(popen(cmd.c_str(), "w"));
+    PipeHandle pipe(platform::popenShell(cmd, /*writeMode=*/true));
     if (!pipe) {
         error = "Failed to start FFmpeg for frame saving: " + path;
         return false;

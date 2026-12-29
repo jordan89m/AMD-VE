@@ -46,17 +46,27 @@ void closeFdIfValid(const int fd) {
 #endif
 }
 
+#ifdef AVE_HAVE_VULKAN
 bool hasRequiredDeviceExtensions(VkPhysicalDevice device) {
     uint32_t extensionCount = 0;
     vkEnumerateDeviceExtensionProperties(device, nullptr, &extensionCount, nullptr);
     std::vector<VkExtensionProperties> availableExtensions(extensionCount);
     vkEnumerateDeviceExtensionProperties(device, nullptr, &extensionCount,
                                          availableExtensions.data());
+    // The FD external-memory/semaphore extensions exist for HIP
+    // interop on Linux; Windows has no FD handle type, and the
+    // Windows backends use host-visible buffers instead.
+#if defined(_WIN32)
+    const std::array<const char*, 1> requiredExtensions = {{
+        VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
+    }};
+#else
     const std::array<const char*, 3> requiredExtensions = {{
         VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
         VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
         VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
     }};
+#endif
     return std::all_of(requiredExtensions.begin(), requiredExtensions.end(),
                        [&](const char* requiredName) {
                            return std::any_of(
@@ -88,6 +98,7 @@ uint32_t selectComputeQueueFamilyIndex(const AVVulkanDeviceContext* vkContext) {
 
     return std::numeric_limits<uint32_t>::max();
 }
+#endif  // AVE_HAVE_VULKAN
 
 }  // namespace
 
@@ -243,8 +254,10 @@ bool ave::VulkanRuntime::initialize(std::string& error) {
     queueCreateInfo.pQueuePriorities = &queuePriority;
 
     std::vector<const char*> deviceExtensions = {
+#if !defined(_WIN32)
         VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
         VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
+#endif
         // Context7 explicitly mandates VK_KHR_synchronization2 to prevent cross-API stalls
     // Submissions must use vkCmdPipelineBarrier2 with appropriate VkImageMemoryBarrier2 / VkBufferMemoryBarrier2 structures.
         VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME
@@ -343,6 +356,7 @@ bool ave::VulkanRuntime::initialize(const AVBufferRef* ffmpegHwDeviceContext, st
         return false;
     }
 
+#if !defined(_WIN32)
     const auto vkGetMemoryFd =
         reinterpret_cast<PFN_vkGetMemoryFdKHR>(
             vkGetDeviceProcAddr(vkContext->act_dev, "vkGetMemoryFdKHR"));
@@ -355,6 +369,7 @@ bool ave::VulkanRuntime::initialize(const AVBufferRef* ffmpegHwDeviceContext, st
             "export entry points are unavailable on the supplied device.";
         return false;
     }
+#endif
 
     AVBufferRef* adoptedRef = av_buffer_ref(const_cast<AVBufferRef*>(ffmpegHwDeviceContext));
     if (adoptedRef == nullptr) {
@@ -402,13 +417,18 @@ bool ave::VulkanRuntime::allocateExternalBuffer(std::size_t sizeBytes,
         return false;
     }
 
+    // On Windows there is no FD to export (and the only caller closes
+    // it immediately, using the mapped pointer), so allocate a plain
+    // host-visible buffer and report fdOut = -1.
     VkExternalMemoryBufferCreateInfo extBufInfo{};
     extBufInfo.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
     extBufInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
 
     VkBufferCreateInfo bufInfo{};
     bufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+#if !defined(_WIN32)
     bufInfo.pNext = &extBufInfo;
+#endif
     bufInfo.size = sizeBytes;
     bufInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     bufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -448,7 +468,9 @@ bool ave::VulkanRuntime::allocateExternalBuffer(std::size_t sizeBytes,
 
     VkMemoryAllocateInfo allocInfo{};
     allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+#if !defined(_WIN32)
     allocInfo.pNext = &exportAllocInfo;
+#endif
     allocInfo.allocationSize = memReqs.size;
     allocInfo.memoryTypeIndex = memTypeIndex;
 
@@ -466,6 +488,9 @@ bool ave::VulkanRuntime::allocateExternalBuffer(std::size_t sizeBytes,
         return false;
     }
 
+#if defined(_WIN32)
+    const int exportedFd = -1;
+#else
     VkMemoryGetFdInfoKHR getFdInfo{};
     getFdInfo.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
     getFdInfo.memory = memory;
@@ -486,6 +511,7 @@ bool ave::VulkanRuntime::allocateExternalBuffer(std::size_t sizeBytes,
         error = "Failed to get FD for external Vulkan memory.";
         return false;
     }
+#endif
 
     void* mappedPtr = nullptr;
     if (vkMapMemory(impl_->device, memory, 0, sizeBytes, 0, &mappedPtr) != VK_SUCCESS) {

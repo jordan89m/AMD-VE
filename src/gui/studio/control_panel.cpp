@@ -99,8 +99,11 @@ const std::vector<EncoderSpec>& encoderSpecs() {
         v.push_back({QStringLiteral("libsvtav1"), QStringLiteral("AV1 (CPU, SVT-AV1)"),
                      {QString()}, {QStringLiteral("Auto")}, svtPresets, QStringLiteral("8"), true,
                      63, 28, {QStringLiteral("mp4"), QStringLiteral("mkv")}});
-        // AMD GPU encoders through VAAPI (Mesa): no extra runtime needed on Linux.
+        // AMD GPU encoders through VAAPI (Mesa): no extra runtime needed
+        // on Linux. VAAPI does not exist on Windows, where AMF below is
+        // the AMD hardware encoder path.
         const QStringList gpuPresets = {QStringLiteral("default")};
+#if !defined(_WIN32)
         v.push_back({QStringLiteral("h264_vaapi"), QStringLiteral("H.264 (AMD GPU, fast)"),
                      {QString(), QStringLiteral("main"), QStringLiteral("high")},
                      {QStringLiteral("Auto"), QStringLiteral("Main"), QStringLiteral("High")},
@@ -112,6 +115,7 @@ const std::vector<EncoderSpec>& encoderSpecs() {
         v.push_back({QStringLiteral("av1_vaapi"), QStringLiteral("AV1 (AMD GPU, fast)"),
                      {QString()}, {QStringLiteral("Auto")}, gpuPresets, QStringLiteral("default"),
                      true, 63, 28, {QStringLiteral("mp4"), QStringLiteral("mkv")}});
+#endif
         v.push_back({QStringLiteral("h264_amf"), QStringLiteral("H.264 (AMD GPU, AMF)"),
                      {QString(), QStringLiteral("main"), QStringLiteral("high")},
                      {QStringLiteral("Auto"), QStringLiteral("Main"), QStringLiteral("High")},

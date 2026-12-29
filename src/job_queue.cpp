@@ -1,4 +1,5 @@
 #include "ave/job_queue.hpp"
+#include "ave/platform.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -723,11 +724,7 @@ bool JobQueueStore::clear(std::string& error) const {
 }
 
 std::string JobQueueStore::defaultPath() {
-    const char* home = std::getenv("HOME");
-    if (home != nullptr) {
-        return std::string(home) + "/.config/ave/job_queue.state";
-    }
-    return "/tmp/ave_job_queue.state";
+    return (platform::configDirectory() / "job_queue.state").string();
 }
 
 }  // namespace ave

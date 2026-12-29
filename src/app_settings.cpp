@@ -2,6 +2,7 @@
 // app_settings.cpp — AppSettings persistence and helpers
 // ─────────────────────────────────────────────────────────────────
 #include "ave/app_settings.hpp"
+#include "ave/platform.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -37,6 +38,9 @@ std::optional<BackendType> backendTypeFromString(const std::string& s) {
     if (s == "glsl"
      || s == "glsl-shader"
      || s == "glsl_shader") { return BackendType::GlslShader; }
+    if (s == "directml"
+     || s == "direct_ml"
+     || s == "dml")         { return BackendType::DirectMl;   }
     return std::nullopt;
 }
 
@@ -77,11 +81,7 @@ std::string boolStr(bool b) { return b ? "true" : "false"; }
 // AppSettings::defaultPath
 // ─────────────────────────────────────────────────────────────────
 std::string AppSettings::defaultPath() {
-    const char* home = std::getenv("HOME");
-    if (home != nullptr) {
-        return std::string(home) + "/.config/ave/settings.ini";
-    }
-    return "/tmp/ave_settings.ini";
+    return (platform::configDirectory() / "settings.ini").string();
 }
 
 // ─────────────────────────────────────────────────────────────────

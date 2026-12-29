@@ -200,7 +200,8 @@ bool isCompatibleWithBackend(const ave::ManagedModel& model, ave::BackendType ba
                (hasUsableModelPath(model.downloadedPath) && hasMxrExtension(model.downloadedPath)) ||
                (hasUsableModelPath(model.convertedPath) && hasMxrExtension(model.convertedPath));
     }
-    if (backend == ave::BackendType::RocmHip) {
+    if (backend == ave::BackendType::RocmHip ||
+        backend == ave::BackendType::DirectMl) {
         return isRocmHipCompatibleFormat(model.entry.sourceFormat) &&
                hasUsableModelPath(model.downloadedPath) &&
                !hasMxrExtension(model.downloadedPath);
@@ -211,6 +212,7 @@ bool isCompatibleWithBackend(const ave::ManagedModel& model, ave::BackendType ba
     if (backend == ave::BackendType::Auto) {
         return isCompatibleWithBackend(model, ave::BackendType::MiGraphX) ||
                isCompatibleWithBackend(model, ave::BackendType::RocmHip) ||
+               isCompatibleWithBackend(model, ave::BackendType::DirectMl) ||
                isCompatibleWithBackend(model, ave::BackendType::NcnnVulkan);
     }
     return false;
@@ -221,7 +223,8 @@ bool isReadyForBackend(const ave::ManagedModel& model, ave::BackendType backend)
         return (hasUsableModelPath(model.downloadedPath) && hasMxrExtension(model.downloadedPath)) ||
                (hasUsableModelPath(model.convertedPath) && hasMxrExtension(model.convertedPath));
     }
-    if (backend == ave::BackendType::RocmHip) {
+    if (backend == ave::BackendType::RocmHip ||
+        backend == ave::BackendType::DirectMl) {
         return model.state == ave::ModelState::Downloaded &&
                isRocmHipCompatibleFormat(model.entry.sourceFormat) &&
                !model.downloadedPath.empty() &&
@@ -236,6 +239,7 @@ bool isReadyForBackend(const ave::ManagedModel& model, ave::BackendType backend)
     if (backend == ave::BackendType::Auto) {
         return isReadyForBackend(model, ave::BackendType::MiGraphX) ||
                isReadyForBackend(model, ave::BackendType::RocmHip) ||
+               isReadyForBackend(model, ave::BackendType::DirectMl) ||
                isReadyForBackend(model, ave::BackendType::NcnnVulkan);
     }
     return false;
@@ -255,7 +259,8 @@ bool needsMigraphxCompile(const ave::ManagedModel& model, ave::BackendType backe
         return false;
     }
     if (backend == ave::BackendType::Auto &&
-        isReadyForBackend(model, ave::BackendType::RocmHip)) {
+        (isReadyForBackend(model, ave::BackendType::RocmHip) ||
+         isReadyForBackend(model, ave::BackendType::DirectMl))) {
         return false;
     }
     return true;
@@ -324,6 +329,9 @@ std::optional<ave::BackendType> backendFromString(const QString& s) {
     if (n == "glsl-shader" || n == "glsl_shader" || n == "glsl") {
         return ave::BackendType::GlslShader;
     }
+    if (n == "directml" || n == "direct_ml" || n == "dml") {
+        return ave::BackendType::DirectMl;
+    }
     return std::nullopt;
 }
 
@@ -336,6 +344,7 @@ QString backendDisplayName(ave::BackendType backend) {
         case ave::BackendType::NcnnVulkan:    return QStringLiteral("NCNN Vulkan");
         case ave::BackendType::VapourSynth:   return QStringLiteral("VapourSynth");
         case ave::BackendType::GlslShader:    return QStringLiteral("GLSL Shader");
+        case ave::BackendType::DirectMl:      return QStringLiteral("DirectML");
     }
     return QStringLiteral("Unknown");
 }
@@ -1115,9 +1124,14 @@ void MainWindow::buildUi() {
     setupGrid->addWidget(browseOut, 2, 3);
 
     backendCombo_ = new QComboBox(setupGroup);
+#if defined(_WIN32)
+    backendCombo_->addItem("Auto (DirectML → Vulkan Compute → NCNN)", static_cast<int>(ave::BackendType::Auto));
+#else
     backendCombo_->addItem("Auto (MiGraphX → ROCm/HIP → Vulkan Compute → NCNN)", static_cast<int>(ave::BackendType::Auto));
     backendCombo_->addItem("MiGraphX (ROCm)",         static_cast<int>(ave::BackendType::MiGraphX));
     backendCombo_->addItem("ROCm/HIP (ONNX Runtime)", static_cast<int>(ave::BackendType::RocmHip));
+#endif
+    backendCombo_->addItem("DirectML (ONNX Runtime)", static_cast<int>(ave::BackendType::DirectMl));
     backendCombo_->addItem("NCNN (Vulkan)",            static_cast<int>(ave::BackendType::NcnnVulkan));
     backendCombo_->addItem("Vulkan Compute",           static_cast<int>(ave::BackendType::VulkanCompute));
     backendCombo_->addItem("VapourSynth",              static_cast<int>(ave::BackendType::VapourSynth));
@@ -1128,7 +1142,10 @@ void MainWindow::buildUi() {
     codecCombo_ = new QComboBox(setupGroup);
     codecCombo_->addItems({
         "libx264", "libx265", "libsvtav1",
+#if !defined(_WIN32)
+        // VAAPI is Linux-only; AMF is the AMD hardware encoder on Windows.
         "h264_vaapi", "hevc_vaapi", "av1_vaapi",
+#endif
         "h264_amf", "hevc_amf", "av1_amf",
         "libvpx-vp9", "libaom-av1", "ffv1", "utvideo"
     });

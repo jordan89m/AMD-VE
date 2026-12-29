@@ -1,5 +1,7 @@
 #include "ave/model_manager.hpp"
 
+#include "ave/platform.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -216,7 +218,7 @@ std::filesystem::path tempBaseDirectory() {
     std::error_code ec;
     auto base = fs::temp_directory_path(ec);
     if (ec || base.empty()) {
-        return fs::path("/tmp");
+        return platform::tempDirectory();
     }
     return base;
 }
@@ -385,16 +387,7 @@ bool hasMxrExtension(const std::string& path) {
 }
 
 std::string shellQuote(const std::string& value) {
-    std::string out = "'";
-    for (char ch : value) {
-        if (ch == '\'') {
-            out += "'\\''";
-        } else {
-            out.push_back(ch);
-        }
-    }
-    out.push_back('\'');
-    return out;
+    return platform::quoteShellArg(value);
 }
 
 std::string trimLine(std::string line) {
@@ -1446,11 +1439,7 @@ constexpr const char* kPreparedCopyTag = ".ave-prepared.";
 // write, compile or delete each other's copy.
 std::string preparedCopyFileName(const std::filesystem::path& source) {
     static std::atomic<unsigned> counter{0};
-#if defined(__unix__) || defined(__APPLE__)
-    const long pid = static_cast<long>(getpid());
-#else
-    const long pid = 0;
-#endif
+    const long pid = platform::currentProcessId();
     return source.filename().string() + kPreparedCopyTag + std::to_string(pid) + '.'
          + std::to_string(counter.fetch_add(1));
 }
@@ -1459,7 +1448,6 @@ std::string preparedCopyFileName(const std::filesystem::path& source) {
 // exists left behind (the app was killed in the middle of a compile).
 void removeStalePreparedCopies(const std::filesystem::path& dir,
                                const std::filesystem::path& source) {
-#if defined(__unix__) || defined(__APPLE__)
     const std::string prefix = source.filename().string() + kPreparedCopyTag;
     std::error_code ec;
     for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
@@ -1473,18 +1461,14 @@ void removeStalePreparedCopies(const std::filesystem::path& dir,
         } catch (...) {
             continue;
         }
-        if (pid <= 0 || pid == static_cast<long>(getpid())) {
+        if (pid <= 0 || pid == platform::currentProcessId()) {
             continue;
         }
-        if (kill(static_cast<pid_t>(pid), 0) == -1 && errno == ESRCH) {
+        if (!platform::processExists(pid)) {
             std::error_code removeEc;
             std::filesystem::remove(it->path(), removeEc);
         }
     }
-#else
-    (void)dir;
-    (void)source;
-#endif
 }
 
 // Writes the prepared copy of `source` and sets `written` to where it went:
@@ -1918,15 +1902,26 @@ bool curlDownload(const std::string& url, const std::filesystem::path& destPath,
 #endif // AVE_HAVE_CURL
 
 // ─── Zip archive extraction ──────────────────────────────────────
-// Requires `unzip` on PATH (standard on all Linux distributions).
+// Requires `unzip` on PATH (standard on all Linux distributions). On
+// Windows the built-in bsdtar (tar.exe, Windows 10 1803+) reads zip
+// archives, so no extra tool is needed there.
 bool extractFromZip(const std::filesystem::path& zipPath,
                     const std::string& internalPath,
                     const std::filesystem::path& destFile,
                     std::string& error) {
+#if defined(_WIN32)
+    const bool useTar = process_observer::commandInPath("tar");
+    if (!useTar && !process_observer::commandInPath("unzip")) {
+        error = "Neither 'tar' nor 'unzip' found in PATH – cannot extract from archive.";
+        return false;
+    }
+#else
+    const bool useTar = false;
     if (!process_observer::commandInPath("unzip")) {
         error = "'unzip' not found in PATH – cannot extract from archive.";
         return false;
     }
+#endif
 
     // Extract with -j (junk paths) into a secure temp directory next to the zip.
     std::error_code ec;
@@ -1938,16 +1933,19 @@ bool extractFromZip(const std::filesystem::path& zipPath,
     }
 
     process_observer::CommandResult result;
-    if (!process_observer::runCommandArgs(
-            {"unzip", "-o", "-j", zipPath.string(), internalPath, "-d", tempDir->string()},
-            result,
-            error)) {
+    const std::vector<std::string> extractArgs = useTar
+        ? std::vector<std::string>{"tar", "-xf", zipPath.string(), "-C",
+                                   tempDir->string(), internalPath}
+        : std::vector<std::string>{"unzip", "-o", "-j", zipPath.string(),
+                                   internalPath, "-d", tempDir->string()};
+    if (!process_observer::runCommandArgs(extractArgs, result, error)) {
         std::filesystem::remove_all(*tempDir, ec);
         return false;
     }
     if (result.exitCode != 0) {
         std::filesystem::remove_all(*tempDir, ec);
-        error = "unzip failed (exit " + std::to_string(result.exitCode) +
+        error = std::string(useTar ? "tar" : "unzip") + " failed (exit " +
+                std::to_string(result.exitCode) +
                 ") extracting '" + internalPath + "' from archive.";
         const auto output = process_observer::trimOutput(result.mergedOutput);
         if (!output.empty()) {
@@ -1956,11 +1954,13 @@ bool extractFromZip(const std::filesystem::path& zipPath,
         return false;
     }
 
-    const auto extracted = *tempDir /
-        std::filesystem::path(internalPath).filename();
+    // unzip -j junks the internal path; tar keeps it.
+    const auto extracted = useTar
+        ? *tempDir / std::filesystem::path(internalPath)
+        : *tempDir / std::filesystem::path(internalPath).filename();
     if (!fileExists(extracted)) {
         std::filesystem::remove_all(*tempDir, ec);
-        error = "Extracted file not found after unzip: " + extracted.string();
+        error = "Extracted file not found after extraction: " + extracted.string();
         return false;
     }
 

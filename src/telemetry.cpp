@@ -13,6 +13,7 @@
 #  include <sys/wait.h>
 #endif
 
+#include "ave/platform.hpp"
 #include "ave/process_observer.hpp"
 
 namespace ave {
@@ -35,7 +36,7 @@ std::string buildTelemetryCommand() {
     if (process_observer::commandInPath("timeout")) {
         cmd << "timeout --foreground 3s ";
     }
-    cmd << "rocm-smi --showuse --showmemuse --showtemp --showclocks --json 2>/dev/null";
+    cmd << "rocm-smi --showuse --showmemuse --showtemp --showclocks --json 2>" << platform::nullDevicePath();
     return cmd.str();
 }
 
@@ -268,7 +269,12 @@ AmdTelemetryProbe probeAmdTelemetrySupport() {
     probe.source = "rocm-smi";
     if (!process_observer::commandInPath("rocm-smi")) {
         probe.detail = "AMD telemetry unavailable: rocm-smi is not on PATH.";
+#if defined(_WIN32)
+        probe.remediation = "rocm-smi is a Linux ROCm tool; GPU telemetry "
+                            "is not available on Windows yet.";
+#else
         probe.remediation = "Install the rocm-smi package or add /opt/rocm/bin to PATH.";
+#endif
         return probe;
     }
 

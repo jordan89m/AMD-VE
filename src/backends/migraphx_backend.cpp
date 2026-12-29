@@ -60,6 +60,7 @@
 #include "ave/model_catalog.hpp"
 #include "ave/model_manager.hpp"
 #include "ave/observability.hpp"
+#include "ave/platform.hpp"
 #include "ave/process_observer.hpp"
 #include "ave/rgb_video_loop.hpp"
 #include "ave/runtime_diagnostics.hpp"
@@ -435,10 +436,7 @@ std::string currentRuntimeFingerprint(const std::string& compileProfile,
 }
 
 std::string defaultAveCacheDir() {
-    if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
-        return std::string(home) + "/.cache/ave";
-    }
-    return "/tmp/ave_cache";
+    return platform::cacheDirectory().string();
 }
 
 std::filesystem::path defaultMiGraphXProblemCachePath(const std::string& fingerprint) {
@@ -4836,12 +4834,14 @@ struct MiGraphXBackend::Impl {
 // ─────────────────────────────────────────────────────────────────
 
 MiGraphXBackend::MiGraphXBackend()  : impl_(std::make_unique<Impl>()) {
+#ifdef AVE_HAVE_MIGRAPHX
     std::string initEnvError;
     const int defaultDeviceIdx = autoSelectedVisibleDeviceIndex().value_or(0);
     if (!applyDefaultMiGraphXProcessEnv(defaultDeviceIdx, initEnvError)) {
         std::cerr << "[migraphx] WARNING: failed to prime default MiGraphX environment: "
                   << initEnvError << std::endl;
     }
+#endif
     impl_->opts = compileOptionsFromEnv();
 }
 MiGraphXBackend::~MiGraphXBackend() = default;
@@ -4915,12 +4915,14 @@ bool MiGraphXBackend::initialize(std::string& error) {
 
     impl_->initialised = true;
 
+#ifdef AVE_HAVE_MIGRAPHX
     if (!applyDefaultMiGraphXProcessEnv(impl_->deviceIdx, error)) {
         error = InferenceError::runtimeFailure(
             "MiGraphX init: unable to apply default runtime tuning environment.",
             error).format();
         return false;
     }
+#endif
 
 #ifdef AVE_HAVE_HIP
     if (devCount > 1 && std::getenv("HIP_VISIBLE_DEVICES") == nullptr &&
@@ -4938,7 +4940,9 @@ bool MiGraphXBackend::initialize(std::string& error) {
     // ── G6: Log version tuple and MIGRAPHX_* env vars ───────────
     obs::logVersionTuple();
     obs::logMiGraphXEnvironment();
+#ifdef AVE_HAVE_MIGRAPHX
     impl_->interopBridge.logConfig();
+#endif
     if (!impl_->opts.offloadCopy) {
         std::cout << "[migraphx] device tensor path (offload_copy=0): the app copies "
                      "tensors to and from the card through pinned host staging."

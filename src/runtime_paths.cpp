@@ -1,4 +1,5 @@
 #include "ave/runtime_paths.hpp"
+#include "ave/platform.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -23,7 +24,7 @@ fs::path tempScopedFallbackRoot() {
     std::error_code ec;
     fs::path tempRoot = fs::temp_directory_path(ec);
     if (ec || tempRoot.empty()) {
-        tempRoot = fs::path("/tmp");
+        tempRoot = platform::tempDirectory();
     }
 
 #if defined(__linux__)
@@ -205,6 +206,11 @@ std::filesystem::path defaultWritableCacheDir() {
         return *overrideDir;
     }
 
+#if defined(_WIN32)
+    if (const auto localAppData = envPath("LOCALAPPDATA"); localAppData.has_value()) {
+        return *localAppData / "ave" / "cache";
+    }
+#endif
     const char* xdgCacheHome = std::getenv("XDG_CACHE_HOME");
     if (xdgCacheHome != nullptr && *xdgCacheHome != '\0') {
         return fs::path(xdgCacheHome) / "ave";
@@ -223,6 +229,11 @@ std::filesystem::path defaultWritableModelsDir() {
         return *overrideDir;
     }
 
+#if defined(_WIN32)
+    if (const auto localAppData = envPath("LOCALAPPDATA"); localAppData.has_value()) {
+        return *localAppData / "ave" / "models";
+    }
+#endif
     const char* xdgDataHome = std::getenv("XDG_DATA_HOME");
     if (xdgDataHome != nullptr && *xdgDataHome != '\0') {
         return fs::path(xdgDataHome) / "ave" / "models";

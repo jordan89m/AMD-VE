@@ -3,6 +3,7 @@
 #include <string>
 
 #include "ave/telemetry.hpp"
+#include "ave/platform.hpp"
 
 namespace {
 
@@ -47,13 +48,13 @@ void testTelemetryPressureHintAppearsInSummary() {
 void testTelemetryProbeSummaryWhenUnsupported() {
     const char* originalPath = std::getenv("PATH");
     if (originalPath != nullptr) {
-        setenv("PATH", "", 1);
+        ave::platform::setEnv("PATH", "");
     }
     const auto probe = ave::probeAmdTelemetrySupport();
     assert(!probe.supported);
     assert(probe.summary().find("rocm-smi") != std::string::npos);
     if (originalPath != nullptr) {
-        setenv("PATH", originalPath, 1);
+        ave::platform::setEnv("PATH", originalPath);
     }
 }
 

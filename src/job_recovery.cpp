@@ -1,4 +1,5 @@
 #include "ave/job_recovery.hpp"
+#include "ave/platform.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -504,11 +505,7 @@ bool JobRecoveryStore::clear(std::string& error) const {
 }
 
 std::string JobRecoveryStore::defaultPath() {
-    const char* home = std::getenv("HOME");
-    if (home != nullptr) {
-        return std::string(home) + "/.config/ave/job_recovery.state";
-    }
-    return "/tmp/ave_job_recovery.state";
+    return (platform::configDirectory() / "job_recovery.state").string();
 }
 
 }  // namespace ave

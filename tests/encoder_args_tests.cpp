@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "ave/encoder_args.hpp"
+#include "ave/platform.hpp"
 
 namespace {
 
@@ -42,7 +43,7 @@ void testSoftwareEncoderKeepsCrfAndPreset() {
 }
 
 void testVaapiUsesConstantQpAndUpload() {
-    setenv("AVE_VAAPI_DEVICE", "/dev/dri/renderD999", 1);
+    ave::platform::setEnv("AVE_VAAPI_DEVICE", "/dev/dri/renderD999");
     ave::EncoderRequest r;
     r.codec = "hevc_vaapi";
     r.crf = 22;
@@ -62,7 +63,7 @@ void testVaapiUsesConstantQpAndUpload() {
     r.crf = 28;  // SVT-AV1 scale 0-63 → VAAPI AV1 QP 0-255
     r.profile.clear();
     assert(after(ave::buildEncoderArgs(r).codec, "-qp") == "112");
-    unsetenv("AVE_VAAPI_DEVICE");
+    ave::platform::unsetEnv("AVE_VAAPI_DEVICE");
 }
 
 void testAmfUsesConstantQp() {

@@ -3,6 +3,7 @@
 // ─────────────────────────────────────────────────────────────────
 #include "ave/observability.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstdint>
@@ -25,6 +26,7 @@
 #endif
 
 #include "ave/process_observer.hpp"
+#include "ave/platform.hpp"
 #include "ave/runtime_diagnostics.hpp"
 
 #ifdef AVE_HAVE_MIGRAPHX
@@ -42,8 +44,12 @@ namespace {
 constexpr std::uint64_t kFnv1a64Offset = 1469598103934665603ull;
 constexpr std::uint64_t kFnv1a64Prime = 1099511628211ull;
 
-// Run a shell command and capture its first line of stdout.
-std::string captureFirstLine(const std::string& cmd) {
+// First line of a command's stdout containing any of `needles`
+// (all lines when empty). Filtering in-process keeps this working
+// where grep/head do not exist (Windows).
+std::string captureFirstMatchingLine(
+        const std::string& cmd,
+        const std::vector<std::string_view>& needles) {
     int exitCode = 0;
     const auto output = process_observer::captureCommandStdout(cmd, exitCode);
     if (!output.has_value() || exitCode != 0) {
@@ -52,7 +58,14 @@ std::string captureFirstLine(const std::string& cmd) {
     std::istringstream input(*output);
     for (std::string line; std::getline(input, line);) {
         const std::string trimmed = process_observer::trimOutput(line);
-        if (!trimmed.empty()) {
+        if (trimmed.empty()) {
+            continue;
+        }
+        if (needles.empty()
+            || std::any_of(needles.begin(), needles.end(),
+                           [&trimmed](const std::string_view needle) {
+                               return trimmed.find(needle) != std::string::npos;
+                           })) {
             return trimmed;
         }
     }
@@ -93,20 +106,23 @@ void logVersionTuple() {
 #endif
 
     // Vulkan API + driver (via vulkaninfo, best-effort)
-    const std::string vulkanInfo =
-        captureFirstLine("vulkaninfo --summary 2>/dev/null"
-                         " | grep -E 'apiVersion|driverVersion'"
-                         " | head -1");
+    const std::string vulkanInfo = captureFirstMatchingLine(
+        "vulkaninfo --summary 2>" + platform::nullDevicePath(),
+        {"apiVersion", "driverVersion"});
 
     // FFmpeg version
     const std::string ffmpegVer =
-        captureFirstLine("ffmpeg -version 2>&1 | head -1");
+        captureFirstMatchingLine("ffmpeg -version 2>&1", {});
 
     // GPU gfx target
     const std::string gfxTarget = detectAmdGpuArch();
 
-    // Kernel version
-    const std::string kernel = captureFirstLine("uname -r");
+    // Kernel / OS version
+#if defined(_WIN32)
+    const std::string kernel = captureFirstMatchingLine("ver", {});
+#else
+    const std::string kernel = captureFirstMatchingLine("uname -r", {});
+#endif
 
     std::cout << "[version] rocm=" << rocmVer << '\n'
               << "[version] migraphx=" << migraphxVer << '\n'

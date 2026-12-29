@@ -2,6 +2,7 @@
 #include <iostream>
 
 #include "ave/runtime_diagnostics.hpp"
+#include "ave/platform.hpp"
 
 namespace {
 
@@ -96,14 +97,14 @@ void testStatusToString() {
 }
 
 void testSharedGpuArchProbeRespectsEnvironmentOverride() {
-    setenv("HSA_OVERRIDE_GFX_VERSION", "gfx1101:test", 1);
+    ave::platform::setEnv("HSA_OVERRIDE_GFX_VERSION", "gfx1101:test");
     check(ave::detectAmdGpuArch() == "gfx1101:test",
           "shared GPU arch probe should honor the HSA override before probing runtime tools");
 }
 
 void testPreferredAmdDeviceIndexFromEnvironment() {
-    unsetenv("AVE_MIGRAPHX_DEVICE_INDEX");
-    setenv("AVE_GPU_INDEX", "3", 1);
+    ave::platform::unsetEnv("AVE_MIGRAPHX_DEVICE_INDEX");
+    ave::platform::setEnv("AVE_GPU_INDEX", "3");
     check(ave::preferredAmdDeviceIndexFromEnv().has_value(),
           "shared AMD device selection should parse AVE_GPU_INDEX");
     check(*ave::preferredAmdDeviceIndexFromEnv() == 3,

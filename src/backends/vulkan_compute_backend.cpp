@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "ave/frame_io.hpp"
+#include "ave/platform.hpp"
 #include "ave/process_observer.hpp"
 #include "ave/rgb_video_loop.hpp"
 #include "ave/stage.hpp"
@@ -380,9 +381,7 @@ void main() {
 // ─── Utility helpers ────────────────────────────────────────────
 
 std::string spirvCacheDir() {
-    const char* home = std::getenv("HOME");
-    if (!home) return "/tmp/ave-spirv";
-    return std::string(home) + "/.local/share/ave/spirv_cache";
+    return (platform::dataDirectory() / "spirv_cache").string();
 }
 
 // ─── SPIR-V compilation via glslc ──────────────────────────────
@@ -392,7 +391,7 @@ bool compileGlslToSpirv(const std::string& glslSource,
                         std::vector<uint32_t>& spirv,
                         std::string& error) {
     const std::string cacheDir  = spirvCacheDir();
-    const std::string cachePath = cacheDir + "/" + cacheKey + ".spv";
+    const std::string cachePath = (std::filesystem::path(cacheDir) / (cacheKey + ".spv")).string();
 
     // Check cache first
     if (process_observer::fileExists(cachePath)) {
@@ -412,7 +411,7 @@ bool compileGlslToSpirv(const std::string& glslSource,
     std::filesystem::create_directories(cacheDir);
 
     // Write GLSL to temp file
-    const std::string tmpGlsl = cacheDir + "/" + cacheKey + ".comp";
+    const std::string tmpGlsl = (std::filesystem::path(cacheDir) / (cacheKey + ".comp")).string();
     {
         std::ofstream f(tmpGlsl);
         if (!f.is_open()) {
@@ -423,8 +422,9 @@ bool compileGlslToSpirv(const std::string& glslSource,
     }
 
     // Compile via glslc
-    const std::string cmd = "glslc -fshader-stage=compute -o \""
-        + cachePath + "\" \"" + tmpGlsl + "\" 2>&1";
+    const std::string cmd = "glslc -fshader-stage=compute -o "
+        + process_observer::quoteShellArg(cachePath) + " "
+        + process_observer::quoteShellArg(tmpGlsl) + " 2>&1";
     int rc = 0;
     const auto output = process_observer::captureCommandStdout(cmd, rc);
     if (!output.has_value()) {

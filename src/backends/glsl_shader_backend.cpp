@@ -26,6 +26,7 @@
 #include "ave/frame_io.hpp"
 #include "ave/filter_catalog.hpp"
 #include "ave/encoder_args.hpp"
+#include "ave/platform.hpp"
 #include "ave/process_observer.hpp"
 #include "ave/process_progress.hpp"
 #include "ave/stage.hpp"
@@ -35,10 +36,28 @@ namespace ave {
 namespace {
 
 // Check if ffmpeg was built with libplacebo support.
+
+// Escape a filesystem path for use inside an ffmpeg filter argument
+// value ('...' quoted). Forward slashes work on Windows too and avoid
+// the filter parser eating backslashes as escapes.
+std::string escapeFilterPath(const std::string& path) {
+    const std::string generic = std::filesystem::path(path).generic_string();
+    std::string out;
+    for (const char ch : generic) {
+        if (ch == '\\' || ch == '\'' || ch == ':') {
+            out.push_back('\\');
+        }
+        out.push_back(ch);
+    }
+    return out;
+}
+
 bool ffmpegHasLibplacebo() {
-    const int rc = process_observer::normalizeShellExitCode(
-        std::system("ffmpeg -hide_banner -filters 2>/dev/null | grep -q libplacebo"));
-    return rc == 0;
+    int exitCode = -1;
+    const auto output = process_observer::captureCommandStdout(
+        "ffmpeg -hide_banner -filters 2>" + platform::nullDevicePath(), exitCode);
+    return output.has_value() && exitCode == 0
+        && output->find("libplacebo") != std::string::npos;
 }
 
 // Check if mpv is available with GPU shader support.
@@ -48,9 +67,7 @@ bool mpvAvailable() {
 
 // Base directory for shader files.
 std::string shaderBaseDir() {
-    const char* home = std::getenv("HOME");
-    if (!home) { return "/usr/share/ave/shaders"; }
-    return std::string(home) + "/.local/share/ave/shaders";
+    return (platform::dataDirectory() / "shaders").string();
 }
 
 // Map from stage kind to recommended default shader filenames.
@@ -102,7 +119,7 @@ std::vector<std::string> resolveShaders(const EnhancementStage& stage) {
     const std::string base = shaderBaseDir();
     std::vector<std::string> resolved;
     for (const auto& namev : defIt->second) {
-        const std::string full = base + "/" + namev;
+        const std::string full = (std::filesystem::path(base) / namev).string();
         if (process_observer::fileExists(full)) {
             resolved.push_back(full);
         }
@@ -116,7 +133,7 @@ std::vector<std::string> writeCatalogShaders(
         const std::vector<ActiveFilter>& catalogFilters,
         StageKind stageKind) {
     std::vector<std::string> result;
-    const std::string tmpDir = shaderBaseDir() + "/tmp_catalog";
+    const std::string tmpDir = (std::filesystem::path(shaderBaseDir()) / "tmp_catalog").string();
     std::error_code ec;
     std::filesystem::create_directories(tmpDir, ec);
 
@@ -131,7 +148,7 @@ std::vector<std::string> writeCatalogShaders(
         std::string src = resolveSource(*ef, af.paramValues);
 
         // Write to a temp file.
-        const std::string path = tmpDir + "/" + af.id + ".glsl";
+        const std::string path = (std::filesystem::path(tmpDir) / (af.id + ".glsl")).string();
         std::ofstream ofs(path);
         if (ofs) {
             ofs << src;
@@ -344,19 +361,19 @@ StageResult GlslShaderBackend::processVideoFile(
             encoder = std::move(encoderArgs);
         }
         cmd << joinShellArgs(encoder.global);
-        cmd << "-vf \"";
+        std::ostringstream filterChain;
         for (std::size_t i = 0; i < shaderPaths.size(); ++i) {
-            if (i > 0) { cmd << ","; }
-            cmd << "libplacebo=custom_shader_path='" << shaderPaths[i] << "'";
+            if (i > 0) { filterChain << ","; }
+            filterChain << "libplacebo=custom_shader_path='" << escapeFilterPath(shaderPaths[i]) << "'";
             if (outW > 0 && outH > 0 && i == shaderPaths.size() - 1) {
-                cmd << ":w=" << outW << ":h=" << outH;
+                filterChain << ":w=" << outW << ":h=" << outH;
             }
         }
         if (directOutputEncode) {
-            cmd << ',' << (encoder.pixelFilters.empty() ? std::string("format=yuv420p")
-                                                        : encoder.pixelFilters);
+            filterChain << ',' << (encoder.pixelFilters.empty() ? std::string("format=yuv420p")
+                                                                : encoder.pixelFilters);
         }
-        cmd << "\" ";
+        cmd << "-vf " << process_observer::quoteShellArg(filterChain.str()) << ' ';
 
         if (directOutputEncode) {
             cmd << "-map 0:v:0 -map 1:a? "
@@ -400,17 +417,17 @@ StageResult GlslShaderBackend::processVideoFile(
         cmd << "mpv --no-config --vo=gpu-next --gpu-api=vulkan "
             << "--no-audio --no-sub ";
         for (const auto& sp : shaderPaths) {
-            cmd << "--glsl-shader=\"" << sp << "\" ";
+            cmd << process_observer::quoteShellArg("--glsl-shader=" + sp) << ' ';
         }
         if (outW > 0 && outH > 0) {
             cmd << "--vf=scale=" << outW << ":" << outH << " ";
         }
-        cmd << "--o=\"" << outputVideo << "\" "
+        cmd << process_observer::quoteShellArg("--o=" + outputVideo) << ' '
             << "--of=mp4 --ovc=libx264 --ovcopts=crf=0,preset=ultrafast ";
         if (opts.previewDurationSec > 0.0) {
             cmd << "--end=" << opts.previewDurationSec << " ";
         }
-        cmd << "\"" << inputVideo << "\" 2>&1";
+        cmd << process_observer::quoteShellArg(inputVideo) << " 2>&1";
 
         std::cout << "[glsl] Running mpv pipeline: "
                   << shaderPaths.size() << " shaders" << std::endl;

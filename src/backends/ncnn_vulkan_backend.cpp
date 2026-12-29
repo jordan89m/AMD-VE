@@ -41,11 +41,22 @@ namespace {
 
 bool hasVulkanSignal() {
     if (process_observer::commandInPath("vulkaninfo")) { return true; }
+#if defined(_WIN32)
+    // The Vulkan loader ships with the GPU driver in System32.
+    if (const char* systemRoot = std::getenv("SystemRoot");
+        systemRoot != nullptr && *systemRoot != '\0') {
+        const std::string loader =
+            std::string(systemRoot) + "\\System32\\vulkan-1.dll";
+        if (process_observer::fileExists(loader)) { return true; }
+    }
+    return process_observer::fileExists("C:\\Windows\\System32\\vulkan-1.dll");
+#else
     for (const auto& lib : {"/usr/lib/libvulkan.so", "/usr/lib64/libvulkan.so",
                              "/usr/lib/libvulkan.so.1", "/usr/lib64/libvulkan.so.1"}) {
         if (process_observer::fileExists(lib)) { return true; }
     }
     return false;
+#endif
 }
 
 std::optional<int> readNonNegativeEnvIntN(const char* name) {
@@ -226,7 +237,7 @@ bool NcnnVulkanBackend::isAvailable(std::string& reason) const {
     return false;
 #else
     if (!hasVulkanSignal()) {
-        reason = "Vulkan runtime not detected (expected vulkaninfo or libvulkan).";
+        reason = "Vulkan runtime not detected (expected vulkaninfo or the Vulkan loader library).";
         return false;
     }
     reason = "NCNN Vulkan runtime detected and ready.";
